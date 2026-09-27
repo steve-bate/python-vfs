@@ -7,12 +7,14 @@ from .backend import (
     Backend, Capabilities, Entry, FileSystemBackend, LocalBackend,
     AsyncMemoryObjectStore,
 )
+from .composite import CompositeBackend, ReadOnlyBackend
 from .context import bind, current, open_vfs, sync_vfs, unbind
 from .errors import NoVFSBound as NoVFSBound
 from .core import VFS
 from .errors import (
     AlreadyExists, Conflict, DirectoryNotEmpty, InvalidPath, IsADirectory,
-    NoVFSBound, NotADirectory, NotFound, SyncInEventLoop, Unsupported, VFSError,
+    MountConflict, NoVFSBound, NotADirectory, NotFound, SyncInEventLoop,
+    Unsupported, VFSError,
 )
 from .sync import SyncVFS
 
@@ -21,7 +23,8 @@ __all__ = [
     "LocalBackend", "AsyncMemoryObjectStore", "S3Backend", "VFSError",
     "NotFound", "NotADirectory", "IsADirectory", "AlreadyExists",
     "DirectoryNotEmpty", "InvalidPath", "Unsupported", "Conflict",
-    "SyncInEventLoop", "NoVFSBound",
+    "MountConflict", "SyncInEventLoop", "NoVFSBound",
+    "CompositeBackend", "ReadOnlyBackend",
     "bind", "unbind", "current", "open_vfs", "sync_vfs", "user_vfs",
 ]
 

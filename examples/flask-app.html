@@ -184,12 +184,8 @@
         Drop a file here, or click to choose
         <input type="file" id="fileInput">
       </div>
-      <div class="formgrid">
-        <input type="text" id="uploadPath" placeholder="destination: name, folder/, or full path">
-        <button class="primary" id="uploadBtn">Upload</button>
-      </div>
-      <p class="hint" id="uploadHint">Pick a file, then press Upload. Leave the
-      field empty to land in the current directory with its own name.</p>
+      <p class="hint" id="uploadHint">Drop or choose a file — it uploads straight
+      into the current directory with its own name.</p>
       <p class="hint">POSTs multipart bytes to <code>/demo/upload/&lt;user&gt;</code>,
       stored with <code>fs.write()</code> — works for text and binary.</p>
     </div>
@@ -408,15 +404,13 @@ async function upload() {
   const input = $("fileInput");
   const f = input.files[0];
   if (!f) return toast("choose a file", true);
-  const raw = $("uploadPath").value.trim();   // "", "name", "folder/", or "a/b.txt"
   const form = new FormData();
-  form.append("path", raw);
+  form.append("path", state.dir);      // target the current directory
   form.append("file", f);
   await api("POST", `/demo/upload/${encodeURIComponent(state.user)}`,
     { body: form });   // browser sets the multipart boundary
   toast(`uploaded ${f.name}`);
   input.value = "";
-  $("uploadPath").value = "";
   refresh();
 }
 
@@ -492,20 +486,17 @@ async function whoami() {
 
 /* -------------------------------------------------------------- boot & io */
 const dz = $("dropzone");
-const upHint = $("uploadHint");
 dz.onclick = () => $("fileInput").click();
 dz.ondragover = (e) => { e.preventDefault(); dz.classList.add("drag"); };
 dz.ondragleave = () => dz.classList.remove("drag");
 dz.ondrop = (e) => {
   e.preventDefault(); dz.classList.remove("drag");
   $("fileInput").files = e.dataTransfer.files;
-  upHint.textContent = `Selected: ${e.dataTransfer.files[0].name} — set a destination (or leave empty) and press Upload.`;
+  upload();
 };
 $("fileInput").onchange = () => {
-  if ($("fileInput").files[0])
-    upHint.textContent = `Selected: ${$("fileInput").files[0].name} — set a destination (or leave empty) and press Upload.`;
+  if ($("fileInput").files[0]) upload();
 };
-$("uploadBtn").onclick = upload;
 $("mkdirBtn").onclick = mkdir;
 $("moveBtn").onclick = move;
 $("whoamiBtn").onclick = whoami;

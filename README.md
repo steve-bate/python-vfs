@@ -155,16 +155,16 @@ deletes through a link that resolves outside it.
 ### Running the examples
 
 ```bash
-# Per-user roots, Flask + the sync facade; backend chosen by VFS_BACKEND
+# Per-user roots, Flask + the sync facade; storage from examples/flask-app.toml
 uv run flask --app examples.flask-app:flask_app run --port 5001
 uv run python -m examples.flask-app        # in-process demo, no server
-VFS_BACKEND=s3 uv run flask --app examples.flask-app:flask_app run --port 5001
 ```
 
-`examples/flask-app.toml` holds the storage parameters (`[fs]` root, `[s3]`
-endpoint/credentials). `vfs.s3.S3Backend` in the package is a complete `Backend`
-implementation over boto3 (any S3 endpoint: AWS, MinIO, R2) — install with the
-`vfs[s3]` extra.
+`examples/flask-app.toml` holds the storage parameters: a `[root]` section plus
+optional `[mount.NAME]` sections, each naming its backend with a `type` key
+(`fs` | `memory` | `s3`). `vfs.s3.S3Backend` in the package is a complete
+`Backend` implementation over boto3 (any S3 endpoint: AWS, MinIO, R2) — install
+with the `vfs[s3]` extra.
 
 ## Honest limits
 

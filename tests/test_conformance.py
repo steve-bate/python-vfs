@@ -8,13 +8,13 @@ from typing import Any, AsyncIterator, Coroutine, Iterator, TypeVar
 
 import pytest
 
-from vfs import (AlreadyExists, AsyncMemoryObjectStore, DirectoryNotEmpty, InvalidPath,
-                  IsADirectory, FileSystemBackend, NotADirectory, NotFound,
-                  Unsupported, VFS)
+from vfs import (AlreadyExists, AsyncMemoryObjectStore, CompositeBackend,
+                  DirectoryNotEmpty, InvalidPath, IsADirectory, FileSystemBackend,
+                  NotADirectory, NotFound, Unsupported, VFS)
 
 T = TypeVar("T")
 
-BACKENDS = ["memory", "local", "s3"]
+BACKENDS = ["memory", "local", "s3", "composite-memory", "composite-mixed"]
 
 _S3_IMPORT_ERROR = None
 try:
@@ -32,6 +32,14 @@ def vfs(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[VFS]:
         yield VFS(AsyncMemoryObjectStore())
     elif request.param == "local":
         yield VFS(FileSystemBackend(str(tmp_path / "store")))
+    elif request.param == "composite-memory":
+        cb = CompositeBackend(AsyncMemoryObjectStore())
+        run(cb.mount("mnt", AsyncMemoryObjectStore()))
+        yield VFS(cb)
+    elif request.param == "composite-mixed":
+        cb = CompositeBackend(FileSystemBackend(str(tmp_path / "root")))
+        run(cb.mount("mnt", AsyncMemoryObjectStore()))
+        yield VFS(cb)
     else:
         if not _HAVE_S3:
             pytest.skip("s3 extra not installed (boto3/moto)")
@@ -52,6 +60,13 @@ def arun(agen: AsyncIterator[T]) -> list[T]:
     async def collect() -> list[T]:
         return [x async for x in agen]
     return asyncio.run(collect())
+
+
+# A composite fixture mounts a second backend at "mnt"; that mount point is a
+# legitimate directory in the root namespace. Root-listing assertions that are
+# about *the root backend's own entries* (not the mount) exclude it here.
+def root_entries(vfs: VFS) -> list[str]:
+    return [n for n in run(vfs.listdir("")) if n != "mnt"]
 
 
 # ---------------------------------------------------------------- paths
@@ -234,7 +249,7 @@ def test_rmtree_removes_tree(vfs: VFS) -> None:
     run(vfs.write("d/b.txt", b"y"))
     run(vfs.rmtree("d"))
     assert not run(vfs.exists("d"))
-    assert run(vfs.listdir("")) == []
+    assert root_entries(vfs) == []
 
 
 def test_rmtree_missing_raises(vfs: VFS) -> None:
@@ -280,9 +295,9 @@ def test_ensure_dir_marker_prefix_lists_as_directory(vfs: VFS) -> None:
     assert run(vfs.exists("empty"))
     assert not run(vfs.isfile("empty"))
     assert run(vfs.info("empty"))["type"] == "directory"
-    assert run(vfs.listdir("")) == ["empty"]       # appears once, as a dir
+    assert root_entries(vfs) == ["empty"]          # appears once, as a dir
     assert run(vfs.listdir("empty")) == []         # nothing inside it
-    assert arun(vfs.iterdir("")) == ["/empty"]
+    assert [p for p in arun(vfs.iterdir("")) if p != "/mnt"] == ["/empty"]
     assert arun(vfs.iterdir("", recursive=True)) == []
     assert run(vfs.glob("**/*")) == []
     assert run(vfs.usage("")) == 0
@@ -352,7 +367,7 @@ def test_ensure_dir_rmtree_removes_markers_without_trace(vfs: VFS) -> None:
     run(vfs.ensure_dir("t/empty"))
     run(vfs.writetext("t/f.txt", "zz"))
     run(vfs.rmtree("t"))
-    assert not run(vfs.exists("t")) and run(vfs.listdir("")) == []
+    assert not run(vfs.exists("t")) and root_entries(vfs) == []
     assert run(vfs.usage("")) == 0
 
 
@@ -375,7 +390,7 @@ def test_ensure_dir_scoped_user_view_stays_inside_its_root() -> None:
 def test_listdir_sorted_and_flat(vfs: VFS) -> None:
     for n in ("c.txt", "a.txt", "b.txt"):
         run(vfs.write(n, b"x"))
-    assert run(vfs.listdir("")) == ["a.txt", "b.txt", "c.txt"]
+    assert root_entries(vfs) == ["a.txt", "b.txt", "c.txt"]
 
 
 def test_listdir_missing_raises(vfs: VFS) -> None:

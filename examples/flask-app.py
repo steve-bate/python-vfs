@@ -15,44 +15,53 @@ it.
 
 ## Configuration (TOML)
 
-The backend and its parameters come from a TOML file — `examples/flask-app.toml`
-by default, override with the `VFS_CONFIG` environment variable. Only the section
-matching the chosen backend is read; everything else is ignored, so one file can
-hold all environments.
+The filesystem comes from a TOML file — `examples/flask-app.toml` by default,
+override with the `VFS_CONFIG` environment variable.
 
-Which backend runs is chosen with `VFS_BACKEND`:
+The storage is one `[root]` section plus any number of `[mount.NAME]` sections.
+Each names its backend with a `type` key; the rest of the keys are that backend's
+own parameters. Mounts are attached *inside each user's filesystem* (the service
+is multi-tenant), so a `[mount.shared]` shows up as `shared/` for every user.
+With no mounts each user sees only their own root.
 
-    fs      (default)  local disk; the root comes from [fs] root
-    memory             in-process S3-shaped store, [fs] ignored — instant tests
-    s3                 any S3 API endpoint; parameters come from [s3]
+    [root]
+    type = "fs"                 # fs | memory | s3
+    root = "/tmp/vfs-store"     # fs: the storage directory
 
-For the filesystem backend, put the storage root in `[fs]`:
+    [mount.objects]             # mount name == the mount path
+    type = "s3"
+    bucket = "objects"
+    per_user = true             # each user gets their own slice (users/<id>/...)
+    read_only = true            # optional; also on_shadow = "allow" | "error"
 
-    [fs]
-    root = "/tmp/vfs-store"
+    [mount.shared]
+    type = "fs"
+    root = "/srv/shared"
+    # per_user defaults to false: the SAME backend is mounted for every user
 
-For S3, put the endpoint and credentials in `[s3]` (the S3 backend is
-`vfs.s3.S3Backend`, optional extra `vfs[s3]`):
+Backend types:
 
-    [s3]
-    bucket = "vfs"
-    endpoint_url = "http://127.0.0.1:9000"   # omit for real AWS S3
-    region = "us-east-1"                     # omit to let botocore's chain decide
-    # Leave access_key/secret_key out to use boto3's normal credential chain
-    # (env, ~/.aws/credentials, IAM role). The values below are MinIO's defaults.
-    access_key = "minioadmin"
-    secret_key = "minioadmin"
-    prefix = ""                              # optional root prefix in the bucket
+    fs       local disk; the `root` key is the directory (default "/tmp/vfs-store")
+    memory   in-process S3-shaped store — no keys, instant tests
+    s3       any S3 API endpoint; `bucket` is required (optional vfs[s3] extra)
 
-A single `VFS_S3_*` environment variable may override any `[s3]` key (handy for
-secrets you do not want on disk): `VFS_S3_ACCESS_KEY`, `VFS_S3_SECRET_KEY`,
+A mount takes `type`, `read_only`, `on_shadow`, `per_user`, plus that backend's
+own keys. `per_user = true` scopes the mount target to the user's own slice
+(using the same `users/<id>` prefix as the root); the default (`false`) mounts
+one shared backend for everyone.
+
+For an `s3` section, the keys are `bucket` (required), `prefix`, `endpoint_url`,
+`region`, `access_key`, `secret_key`. Leave the credentials out to use boto3's
+normal chain (env, ~/.aws/credentials, IAM role). S3 secret keys can also come
+from the environment: `VFS_S3_ACCESS_KEY`, `VFS_S3_SECRET_KEY`,
 `VFS_S3_ENDPOINT_URL`, `VFS_S3_REGION`, `VFS_S3_BUCKET`, `VFS_S3_PREFIX`.
 
-The environment variables `VFS_CONFIG` (config path) and `VFS_BACKEND` also
-override the TOML-driven defaults of `[server] run_port` for `python -m`.
+The environment variables `VFS_CONFIG` (config path) also overrides the TOML
+default of `[server] run_port` for `python -m`.
 """
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 import os
@@ -61,7 +70,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from vfs import (
-    AsyncMemoryObjectStore, Backend, FileSystemBackend,
+    AsyncMemoryObjectStore, Backend, CompositeBackend, FileSystemBackend,
     InvalidPath, IsADirectory, NotADirectory, NotFound, SyncVFS, Unsupported,
     VFS, bind, sync_vfs, unbind,
 )
@@ -76,9 +85,12 @@ else:
 # paths never require it.
 # ----------------------------------------------------------------- storage
 # One backend for the whole process. The default config ships with the repo;
-# point VFS_CONFIG at your own file to change anything. `VFS_BACKEND` picks the
-# section to read; proving the application code does not care which it is.
+# point VFS_CONFIG at your own file to change anything. The storage is a [root]
+# section plus any number of [mount.NAME] sections; each names its backend with
+# a `type` key. The application code never branches on which backend it is.
 DEFAULT_CONFIG = str(Path(__file__).with_name("flask-app.toml"))
+
+_BACKEND_TYPES = ("fs", "memory", "s3")
 
 
 def _env_override(table: dict[str, Any], name: str, env: str) -> dict[str, Any]:
@@ -96,43 +108,94 @@ def load_config() -> dict[str, Any]:
         return tomllib.load(fh)
 
 
-def make_backend(config: dict[str, Any] | None = None) -> Backend:
-    """Build the backend named by VFS_BACKEND from the matching TOML section."""
-    config = config if config is not None else load_config()
-    kind = os.environ.get("VFS_BACKEND", "fs")
-    if kind not in ("fs", "memory", "s3"):
-        raise SystemExit(f"config error: unknown VFS_BACKEND {kind!r} "
-                         "(expected fs, memory, or s3)")
+def _backend_type(section: dict[str, Any]) -> str:
+    """The `type` key of a [root] / [mount.NAME] section, defaulting to fs."""
+    t = section.get("type", "fs")
+    if t not in _BACKEND_TYPES:
+        raise SystemExit(f"config error: unknown backend type {t!r} "
+                         f"(expected one of {', '.join(_BACKEND_TYPES)})")
+    return str(t)
 
+
+def make_backend(config: dict[str, Any] | None = None) -> Backend:
+    """Build the root backend from the config's [root] section.
+
+    Mounts are not applied here: they are attached *per user* in `_user_vfs()`
+    (see `_mount_specs`), so a `[mount.shared]` appears inside every user's
+    filesystem rather than once at the process root.
+    """
+    config = config if config is not None else load_config()
+
+    root_spec = config.get("root")
+    if not isinstance(root_spec, dict):
+        raise SystemExit("config error: a [root] section is required "
+                         "(e.g. [root] type = \"fs\")")
+    return _make_target(_backend_type(root_spec), dict(root_spec))
+
+
+# One spec per mount: (name, target backend, read_only, on_shadow, per_user).
+# `name` is the mount path inside each user's namespace; `target` is the raw
+# backend (scoped per-user at request time when `per_user` is set).
+_MountSpec = tuple[str, Backend, bool, str, bool]
+
+
+def _mount_specs(config: dict[str, Any] | None = None) -> list[_MountSpec]:
+    """Parse the [mount.NAME] tables once, without touching storage."""
+    config = config if config is not None else load_config()
+    mounts = config.get("mount", {})
+    if not mounts:
+        return []
+    if not isinstance(mounts, dict):
+        raise SystemExit("config error: [mount.NAME] must be a table of tables")
+
+    out: list[_MountSpec] = []
+    for name, spec in mounts.items():
+        if not isinstance(spec, dict):
+            raise SystemExit(f"config error: [mount.{name}] must be a table")
+        params = dict(spec)
+        read_only = bool(params.pop("read_only", False))
+        on_shadow = str(params.pop("on_shadow", "allow"))
+        per_user = bool(params.pop("per_user", False))
+        target = _make_target(_backend_type(params), params)
+        out.append((str(name), target, read_only, on_shadow, per_user))
+    return out
+
+
+def _make_target(kind: str, params: dict[str, Any]) -> Backend:
+    """Build a single backend from its `type` + parameters.
+
+    `type` and the mount-only `read_only`/`on_shadow`/`per_user` are not
+    backend parameters and are ignored here. Shared by the root and each mount,
+    so a mount can be a local directory, an in-process store, or an S3 bucket —
+    the same choices the root has.
+    """
+    params = {k: v for k, v in params.items()
+              if k not in ("type", "read_only", "on_shadow", "per_user")}
     if kind == "memory":
         return AsyncMemoryObjectStore()
-
     if kind == "s3":
-        s3 = dict(config.get("s3", {}))
         for key in ("bucket", "endpoint_url", "region",
                     "access_key", "secret_key", "prefix"):
-            _env_override(s3, key, f"VFS_S3_{key.upper()}")
-        bucket = s3.get("bucket")
+            _env_override(params, key, f"VFS_S3_{key.upper()}")
+        bucket = params.get("bucket")
         if not bucket:
-            raise SystemExit("config error: [s3] bucket is required for "
-                             "VFS_BACKEND=s3 (TOML [s3] or VFS_S3_BUCKET)")
+            raise SystemExit("config error: an s3 backend needs a 'bucket'")
         from vfs.s3 import S3Backend      # optional extra: boto3
         return cast(Backend, S3Backend(
             str(bucket),
-            prefix=str(s3.get("prefix") or ""),
-            endpoint_url=s3.get("endpoint_url") or None,
-            region_name=s3.get("region") or None,
-            access_key=s3.get("access_key") or None,
-            secret_key=s3.get("secret_key") or None,
+            prefix=str(params.get("prefix") or ""),
+            endpoint_url=params.get("endpoint_url") or None,
+            region_name=params.get("region") or None,
+            access_key=params.get("access_key") or None,
+            secret_key=params.get("secret_key") or None,
         ))
-
-    # local disk: the root may live in [fs] root or the VFS_ROOT env var
-    fs = dict(config.get("fs", {}))
-    root = os.environ.get("VFS_ROOT") or str(fs.get("root", "/tmp/vfs-store"))
+    # local disk (the only other backend)
+    root = str(params.get("root") or "/tmp/vfs-store")
     return FileSystemBackend(root)
 
 
 BACKEND = make_backend()
+MOUNTS = _mount_specs()
 
 
 # --------------------------------------------------------------- service layer
@@ -172,9 +235,23 @@ flask_app = Flask(__name__)
 
 
 def _user_vfs(user: str) -> VFS:
-    """Build the caller's VFS: one per user, rooted at their own prefix."""
+    """Build the caller's VFS: one per user, rooted at their own prefix.
+
+    Any `[mount.NAME]` mounts are attached inside this user's namespace. A
+    shared mount (`per_user = false`, the default) is the same backend for
+    everyone; a `per_user = true` mount is scoped to this user's own slice of
+    that backend, using the same `users/<id>` convention as the root.
+    """
     import vfs
-    return vfs.user_vfs(BACKEND, user)
+    base = vfs.user_vfs(BACKEND, user)
+    if not MOUNTS:
+        return base
+    cb = CompositeBackend(base.backend)
+    for name, target, read_only, on_shadow, per_user in MOUNTS:
+        t = (target.scope(f"{vfs.USER_PREFIX}/{user}", create=True)
+             if per_user else target)
+        asyncio.run(cb.mount(name, t, read_only=read_only, on_shadow=on_shadow))
+    return VFS(cb)
 
 
 @flask_app.before_request
@@ -281,13 +358,10 @@ def demo_upload(user: str) -> Response | tuple[Response, int]:
     f = request.files.get("file")
     if f is None or not f.filename:
         return jsonify({"error": "no file provided"}), 400
-    # `path` is the destination: trailing slash = folder (keep the file's own
-    # name inside it); any other non-empty value = the full target path
-    # (rename on upload); empty = the user's root, keeping the name.
-    raw = (request.form.get("path") or "").strip()
-    dest = raw.strip("/")
-    as_folder = raw.endswith("/")
-    rel = f"{dest}/{f.filename}" if as_folder and dest else (dest or f.filename)
+    # `path` is the destination *directory* — the file keeps its own name
+    # inside it. Empty means the user's root.
+    dest = (request.form.get("path") or "").strip().strip("/")
+    rel = f"{dest}/{f.filename}" if dest else f.filename
     try:
         fs.write(rel, f.stream.read())
         info = fs.info(rel)

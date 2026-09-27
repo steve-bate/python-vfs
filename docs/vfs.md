@@ -193,6 +193,7 @@ This is what lets route handlers ignore how the VFS was constructed (§4.4).
 FileSystemBackend(root, *, symlinks="skip")   # POSIX directory (alias LocalBackend)
 S3Backend(bucket, *, prefix="", endpoint_url=None, ...)   # optional vfs[s3] extra
 AsyncMemoryObjectStore()                      # S3-shaped in-process store
+CompositeBackend(root)                        # a namespace that mounts other backends (§3.9)
 ```
 
 `FileSystemBackend.symlinks` selects the policy for links found *inside* the root —
@@ -256,8 +257,68 @@ All subclass `VFSError`. Core and backends raise the same vocabulary.
 | `InvalidPath` | escaping path, control characters, non-`str` path, bad user id, writing the root |
 | `Unsupported` | the backend cannot do this natively (no rename, no empty dirs) |
 | `Conflict` | reserved for check-then-act races |
+| `MountConflict` | mounting over/nested with an existing mount, or removing/renaming across a mount point (§3.9) |
 | `SyncInEventLoop` | sync API called inside a running event loop |
 | `NoVFSBound` | `current()`/`open_vfs()`/`sync_vfs()` with nothing bound |
+
+### 3.9 Mounting — the composite filesystem
+
+`CompositeBackend` puts a root backend and any number of *other* backends into
+one namespace. Mount an S3 bucket at `/objects`, another VFS at `/shared`, and
+read/write/glob across all of them through a single `VFS`:
+
+```python
+root = FileSystemBackend("/data")               # the root namespace
+objects = S3Backend("my-bucket")                # an object store
+shared = VFS(FileSystemBackend("/srv/shared"))  # a rooted VFS
+
+cb = CompositeBackend(root)
+await cb.mount("objects", objects)
+await cb.mount("shared", shared, read_only=True)
+
+v = VFS(cb)
+await v.write("objects/key.json", b"...")       # routed to S3
+await v.readtext("shared/notes.txt")            # read-only: writes raise Unsupported
+await v.write("local.txt", b"on the root")      # routed to the root backend
+```
+
+- `mount(path, target, *, read_only=False, on_shadow="allow")` takes a `Backend`
+  *or* a `VFS` (whose scoped backend is used — the public `VFS.backend`
+  property). `unmount(path)` removes a mount. The parameters:
+
+  | Parameter | Type / default | Meaning |
+  |---|---|---|
+  | `path` | `str` | where the mount appears; normalised like any path, but the empty path, `..`, or control characters raise `InvalidPath` (no mount at the root) |
+  | `target` | `Backend \| VFS` | a backend, or a VFS whose scoped backend is mounted (mounting a rooted VFS anchors at *that* root, not the storage root) |
+  | `read_only` | `bool = False` | wrap so `write`/`delete`/`mkdir`/`rmtree`/`rename` raise `Unsupported`; reads/listing pass through, and `subdir()` keeps the wrapper |
+  | `on_shadow` | `"allow"` \| `"error"` | `"allow"` (default) silently shadows root keys under `path`; `"error"` raises `AlreadyExists` if the root holds anything there |
+
+  `mount` raises `MountConflict` on a duplicate or nested mount, `InvalidPath`
+  on a bad path or unknown `on_shadow`, and `AlreadyExists` only when
+  `on_shadow="error"` finds root keys under `path`.
+- Routing is longest-prefix: a key at or under a mount delegates to that
+  backend; everything else goes to the root. Mounts are **flat** — a mount under
+  a mount (or over an existing one) raises `MountConflict`.
+- **Shadowing**: root keys hidden beneath a mount become invisible but are left
+  untouched. `on_shadow="error"` refuses the mount instead, raising
+  `AlreadyExists`, if the root already holds keys there. `unmount()` makes them
+  visible again.
+- **Read-only mounts** wrap the target so `write`/`delete`/`mkdir`/`rmtree`/
+  `rename` raise `Unsupported`; reads and listing pass through. `subdir()` into a
+  read-only mount preserves the wrapper.
+- **Protected mount points**: `rmtree`/`rename` at a mount point — or an
+  `rmtree` that would reach *over* one — raise `MountConflict`, so shadowed root
+  keys are never disturbed behind the caller's back.
+- **Capabilities degrade** to the weakest link: with any mount present,
+  `native_rename` is `False`, so `move()` falls back to copy+delete (which routes
+  correctly per entry), and `mkdir()`/`real_dirs` reflect the least-capable
+  mount. `subdir()` over a composite shifts mounts under the new root and drops
+  the rest.
+
+`CompositeBackend` implements the full `Backend` protocol, so everything in
+§3.2 — `glob`, `walk`, `usage`, `copy_tree`, `subdir`, the `SyncVFS` facade —
+works unchanged over a composite, and the conformance suite runs against it
+(`composite-memory`, `composite-mixed`).
 
 ## 4. Usage examples
 

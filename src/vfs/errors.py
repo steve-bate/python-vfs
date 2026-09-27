@@ -24,6 +24,16 @@ class Conflict(VFSError):
     """Lost a concurrent race between check and act."""
 
 
+class MountConflict(VFSError):
+    """An operation would cross or disturb a mount point.
+
+    Raised when mounting would nest inside another mount (or duplicate one),
+    and when a removal or rename would reach over a mount point — because the
+    shadowed keys in the root underneath the mount would be disturbed or made
+    unreachable in ways the caller cannot see.
+    """
+
+
 class SyncInEventLoop(VFSError):
     """The sync API was called from inside a running event loop."""
 
@@ -35,5 +45,5 @@ class NoVFSBound(VFSError):
 __all__ = [
     "VFSError", "NotFound", "NotADirectory", "IsADirectory", "AlreadyExists",
     "DirectoryNotEmpty", "InvalidPath", "Unsupported", "Conflict",
-    "SyncInEventLoop", "NoVFSBound",
+    "MountConflict", "SyncInEventLoop", "NoVFSBound",
 ]

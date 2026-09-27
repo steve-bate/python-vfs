@@ -38,6 +38,17 @@ class VFS:
         self._root = ""
         self.caps = backend.caps
 
+    @property
+    def backend(self) -> Backend:
+        """The backend this VFS delegates to, scoped to the VFS's own root.
+
+        This is what lets a rooted VFS be mounted into a composite (the mount
+        target's containment anchors at its own root either way). Writing
+        through the backend directly bypasses the core's semantics — read-only
+        use (or mounting) is the intended purpose.
+        """
+        return self._backend
+
     # ---------- path handling ----------
     def _full(self, key: str) -> str:
         if not key:
