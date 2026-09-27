@@ -38,15 +38,23 @@ library does, in ~1000 lines, and it is testable in full.
    normalises a public path into a backend key and rejects escapes and control
    characters. Every method goes through it. The backend re-checks with
    `realpath` — defence in depth.
-3. **No process-global mutable state.** No instance cache, no shared transaction
+3. **Symlink policy is configurable; containment is not.** `LocalBackend` takes
+   `symlinks="skip"` (default) or `"follow"`. The knob decides only whether
+   symlinks *inside* the root are invisible or usable as the file/dir they point
+   at; a link resolving outside the root is refused in both modes, and in
+   `"follow"` mode `delete` removes the link itself rather than its target. The
+   exception vocabulary is deliberate: traversal and absolute-path attempts raise
+   `InvalidPath` from the core gate, while a symlink *scope* escape raises
+   `Unsupported` from the backend.
+4. **No process-global mutable state.** No instance cache, no shared transaction
    flag, no closed state to get stuck in. Two VFS objects cannot affect each
    other; two `SyncVFS` facades each own their event loop.
-4. **Async-native core, sync facade.** The semantics live once in `core.py`.
+5. **Async-native core, sync facade.** The semantics live once in `core.py`.
    `SyncVFS` drives the same coroutines, so Flask and ASGI cannot diverge.
-5. **Capabilities, not assumptions.** `caps` says whether the backend has real
+6. **Capabilities, not assumptions.** `caps` says whether the backend has real
    directories, atomic writes, rename, ranged reads. Callers adapt instead of
    guessing; `move()` becomes rename on disk and copy+delete on an object store.
-6. **Honest errors.** One exception vocabulary, raised by core *and* backends, so
+7. **Honest errors.** One exception vocabulary, raised by core *and* backends, so
    `except vfs.NotFound` works regardless of storage. No raw `OSError` leaking.
 
 ## Layout
@@ -105,12 +113,24 @@ def unbind_vfs(exc=None):
 
 ## Verified
 
-- `uv run pytest`: 148 passed, 2 skipped — every conformance test runs against
-  **both** backends (local disk and object-store-shaped), plus 13 security tests.
-- `uv run mypy`: strict, clean across all 10 files.
+- `uv run pytest`: every conformance test runs against **both** backends (local
+  disk and object-store-shaped), plus the security suite.
+- `uv run mypy`: strict, clean across all modules.
 - Real HTTP: Flask dev server on local disk and uvicorn on the object store both
   serve GET/PUT/DELETE/list, return 400 for `../` and `%2e%2e` traversal, 404 for
   missing files, and keep two users' files separate.
+
+### Symlink policy
+
+`LocalBackend(root, symlinks="skip" | "follow")` — default `"skip"`:
+
+| Policy | In-root symlink | Out-of-root symlink |
+|---|---|---|
+| `"skip"` | invisible to list, refuses traversal | refused |
+| `"follow"` | lists as the file/dir it points at; `read`/`stat` resolve it; `delete` unlinks the link | refused |
+
+Containment does not vary by mode: nothing under the root ever reads, writes or
+deletes through a link that resolves outside it.
 
 ### Running the example
 

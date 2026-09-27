@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
+import stat
 import tempfile
 from dataclasses import dataclass
 from typing import AsyncIterator, Protocol, runtime_checkable
@@ -85,12 +86,32 @@ class LocalBackend:
 
     All work is blocking and is pushed to a worker thread via asyncio.to_thread:
     that keeps the event loop free without pretending local disk is async.
+
+    `symlinks` sets the *policy* for symlinks found inside the root; containment
+    is not configurable:
+
+      * ``"skip"`` (default) — symlinks are invisible to listing and refuse
+        traversal. Nothing under the root resolves through a link.
+      * ``"follow"`` — a symlink whose realpath stays inside the root behaves as
+        the file or directory it points at: listing shows it, read/stat resolve
+        it, delete removes the link itself (never the target). A symlink
+        resolving *outside* the root is still refused in this mode — the option
+        decides visibility of in-root links, never containment.
     """
 
     caps = Capabilities(real_dirs=True, atomic_write=True, native_rename=True,
                         ranged_read=True, cheap_dir_stat=True)
 
-    def __init__(self, root: str, *, _parent_root: str | None = None) -> None:
+    SYMLINK_POLICIES = ("skip", "follow")
+
+    def __init__(self, root: str, *, symlinks: str = "skip",
+                 _parent_root: str | None = None) -> None:
+        if symlinks not in self.SYMLINK_POLICIES:
+            raise Unsupported(
+                f"unknown symlink policy: {symlinks!r} "
+                f"(expected one of {', '.join(self.SYMLINK_POLICIES)})"
+            )
+        self.symlinks = symlinks
         self.root = os.path.realpath(root)
         self._parent_root = os.path.realpath(_parent_root) if _parent_root else None
         os.makedirs(self.root, exist_ok=True)
@@ -105,7 +126,7 @@ class LocalBackend:
 
         Refuses if the prefix resolves (through symlinks) to anywhere outside
         this backend's root — so a scoped view stays contained even if someone
-        planted a symlink at the prefix.
+        planted a symlink at the prefix. The symlink policy is inherited.
         """
         if not prefix:
             return self
@@ -116,15 +137,28 @@ class LocalBackend:
             if not create:
                 raise NotFound(prefix)
             os.makedirs(real, exist_ok=True)
-        return LocalBackend(real, _parent_root=self.root)
+        return LocalBackend(real, symlinks=self.symlinks, _parent_root=self.root)
 
     # --- containment: realpath resolves symlinks in every component ---
-    def _path(self, key: str) -> str:
-        p = os.path.join(self.root, key) if key else self.root
-        real = os.path.realpath(p)
+    def _resolve(self, p: str, key: str) -> str:
+        """realpath + containment, mapping a symlink *loop* to NotFound.
+
+        `os.path.realpath` swallows ELOOP and returns the unresolved path, so the
+        loop is caught by the `isfile`/`stat` call that follows. That must surface
+        as NotFound, not a raw OSError: the vocabulary rule (errors.py) holds
+        whatever the storage does.
+        """
+        try:
+            real = os.path.realpath(p)
+        except OSError:
+            raise NotFound(key) from None
         if real != self.root and not real.startswith(self.root + os.sep):
             raise Unsupported(f"path escapes backend root: {key!r}")
         return real
+
+    def _path(self, key: str) -> str:
+        p = os.path.join(self.root, key) if key else self.root
+        return self._resolve(p, key)
 
     def _target(self, key: str) -> str:
         """Write target: containment is decided on the resolved parent."""
@@ -148,33 +182,83 @@ class LocalBackend:
                 for name in filenames:
                     full = os.path.join(dirpath, name)
                     st = os.lstat(full)
-                    out.append(Entry(os.path.relpath(full, self.root), st.st_size, st.st_mtime))
+                    if self.symlinks == "skip" and stat.S_ISLNK(st.st_mode):
+                        continue    # skip policy: links are invisible, recursive too
+                    rel = os.path.relpath(full, self.root)
+                    if self.symlinks == "follow":
+                        # resolve so listing agrees with read(); a link leaving the
+                        # root is still invisible, which is containment, not policy
+                        try:
+                            real = self._path(rel)
+                        except Unsupported:
+                            continue
+                        if os.path.isfile(real):
+                            rst = os.stat(real)
+                            out.append(Entry(rel, rst.st_size, rst.st_mtime))
+                        continue
+                    out.append(Entry(rel, st.st_size, st.st_mtime))
             return out
         with os.scandir(base) as it:
             for e in it:
-                if e.is_symlink():
-                    continue                # never enumerate links we will not follow
-                st = e.stat(follow_symlinks=False)
                 rel = os.path.relpath(e.path, self.root)
+                if e.is_symlink():
+                    if self.symlinks == "skip":
+                        continue            # never enumerate links we will not follow
+                    try:
+                        real = self._path(rel)
+                    except Unsupported:
+                        continue            # out-of-root link: invisible in every mode
+                    if os.path.isdir(real):
+                        out.append(Entry(rel, 0, os.stat(real).st_mtime, is_dir=True))
+                    elif os.path.isfile(real):
+                        rst = os.stat(real)
+                        out.append(Entry(rel, rst.st_size, rst.st_mtime))
+                    continue
+                st = e.stat(follow_symlinks=False)
                 if e.is_dir(follow_symlinks=False):
                     out.append(Entry(rel, 0, st.st_mtime, is_dir=True))
                 elif e.is_file(follow_symlinks=False):
                     out.append(Entry(rel, st.st_size, st.st_mtime))
         return out
 
+    # --- symlink policy helper ---
+    def _link_hidden(self, key: str) -> bool:
+        """True when `key` addresses a symlink that the skip policy makes invisible.
+
+        Skip mode means "links are not part of the tree": not listed, not
+        addressable. Without this, `delete('alias')` resolves through the link and
+        unlinks the *target*, which is exactly the surprise the policy exists to
+        avoid.
+        """
+        if self.symlinks != "skip" or not key:
+            return False
+        raw = os.path.join(self.root, key)
+        return os.path.islink(raw)
+
     def _stat(self, key: str) -> Entry | None:
+        if self._link_hidden(key):
+            return None
         try:
             real = self._path(key)
         except Unsupported:
             return None
         if not os.path.lexists(real):
             return None
-        st = os.stat(real)
+        try:
+            st = os.stat(real)
+        except OSError:             # symlink loop (ELOOP) or a race with a delete
+            return None
         return Entry(key, st.st_size, st.st_mtime, is_dir=os.path.isdir(real))
 
     def _read(self, key: str, offset: int, length: int | None) -> bytes:
+        if self._link_hidden(key):
+            raise NotFound(key)
         real = self._path(key)
-        if not os.path.isfile(real):
+        try:
+            is_file = os.path.isfile(real)
+        except OSError:             # symlink loop (ELOOP)
+            raise NotFound(key) from None
+        if not is_file:
             raise NotFound(key)
         with open(real, "rb") as f:
             if offset:
@@ -194,6 +278,14 @@ class LocalBackend:
                 os.unlink(tmp)
 
     def _delete(self, key: str) -> None:
+        # Containment first, in every mode: an escaping link is never touched.
+        self._path(key)
+        if self._link_hidden(key):
+            raise NotFound(key)             # skip policy: the link is not addressable
+        raw = os.path.join(self.root, key) if key else self.root
+        if self.symlinks == "follow" and os.path.islink(raw):
+            os.unlink(raw)                  # remove the link, never its target
+            return
         real = self._path(key)
         if not os.path.lexists(real) or os.path.isdir(real):
             raise NotFound(key)
