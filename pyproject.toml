@@ -25,8 +25,13 @@ classifiers = [
 dependencies = []          # library is stdlib-only by design
 
 [project.optional-dependencies]
-# The example app is the only thing needing a web framework.
-examples = ["flask>=3.0", "uvicorn>=0.30"]
+# The example apps are the only things needing a web framework or an S3 client.
+examples = [
+    "flask>=3.0",
+    "uvicorn>=0.30",
+    "boto3>=1.28",                           # S3 backend (examples/s3_backend.py)
+    "tomli>=2.0; python_version < '3.11'",   # TOML parsing below 3.11
+]
 
 [dependency-groups]
 dev = [

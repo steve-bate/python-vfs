@@ -1,0 +1,21 @@
+# Config for examples/fileops.py. The backend is chosen on the command line
+# (--backend fs|s3); only the matching section is read.
+
+[server]
+host = "127.0.0.1"
+port = 5005
+
+# --backend fs: local disk, created on startup.
+[fs]
+root = "/tmp/vfs-store"
+
+# --backend s3: any S3 API endpoint (AWS, MinIO, R2, ...).
+[s3]
+bucket = "vfs"
+endpoint_url = "http://127.0.0.1:9000"   # omit for real AWS S3
+region = "us-east-1"
+# Leave access_key/secret_key out to use boto3's normal credential chain
+# (env, ~/.aws/credentials, IAM role). The values below are MinIO's defaults.
+access_key = "minioadmin"
+secret_key = "minioadmin"
+prefix = ""                              # optional root prefix inside the bucket
