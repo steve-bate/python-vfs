@@ -9,19 +9,38 @@ from typing import Any, AsyncIterator, Coroutine, Iterator, TypeVar
 import pytest
 
 from vfs import (AlreadyExists, AsyncMemoryObjectStore, DirectoryNotEmpty, InvalidPath,
-                  IsADirectory, LocalBackend, NotFound, NotADirectory, Unsupported, VFS)
+                  IsADirectory, FileSystemBackend, NotADirectory, NotFound,
+                  Unsupported, VFS)
 
 T = TypeVar("T")
 
-BACKENDS = ["memory", "local"]
+BACKENDS = ["memory", "local", "s3"]
+
+_S3_IMPORT_ERROR = None
+try:
+    import boto3  # type: ignore[import-untyped]  # noqa: F401,E402
+    import moto  # noqa: F401,E402
+    from vfs.s3 import S3Backend as _S3Backend  # noqa: E402
+    _HAVE_S3 = True
+except ImportError:
+    _HAVE_S3 = False
 
 
 @pytest.fixture(params=BACKENDS)
 def vfs(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[VFS]:
     if request.param == "memory":
         yield VFS(AsyncMemoryObjectStore())
+    elif request.param == "local":
+        yield VFS(FileSystemBackend(str(tmp_path / "store")))
     else:
-        yield VFS(LocalBackend(str(tmp_path / "store")))
+        if not _HAVE_S3:
+            pytest.skip("s3 extra not installed (boto3/moto)")
+        import moto
+        with moto.mock_aws():
+            boto3.client("s3", region_name="us-east-1").create_bucket(
+                Bucket="conformance")
+            yield VFS(_S3Backend("conformance", client=boto3.client(
+                "s3", region_name="us-east-1")))
 
 
 def run(coro: Coroutine[Any, Any, T]) -> T:
@@ -221,6 +240,135 @@ def test_rmtree_removes_tree(vfs: VFS) -> None:
 def test_rmtree_missing_raises(vfs: VFS) -> None:
     with pytest.raises(NotFound):
         run(vfs.rmtree("nope"))
+
+
+# --------------------------------------------------------------- ensure_dir (P5-2)
+def test_ensure_dir_is_idempotent(vfs: VFS) -> None:
+    """The lenient companion to mkdir: callable repeatedly, on any backend."""
+    for _ in range(3):
+        run(vfs.ensure_dir("uploads"))
+    assert run(vfs.isdir("uploads"))
+    assert run(vfs.info("uploads"))["type"] == "directory"
+    # and it creates missing parents, unlike mkdir() on disk
+    run(vfs.ensure_dir("a/b/c"))
+    assert run(vfs.isdir("a/b/c"))
+    assert run(vfs.listdir("a")) == ["b"]
+
+
+def test_ensure_dir_on_file_raises_notadirectory(vfs: VFS) -> None:
+    run(vfs.writetext("f.txt", "x"))
+    with pytest.raises(NotADirectory):
+        run(vfs.ensure_dir("f.txt"))
+    assert run(vfs.readtext("f.txt")) == "x"       # untouched
+
+
+def test_ensure_dir_on_root_and_existing_dir_is_noop(vfs: VFS) -> None:
+    run(vfs.ensure_dir(""))                        # the root always exists
+    run(vfs.write("d/f.txt", b"x"))                # implied dir
+    run(vfs.ensure_dir("d"))                       # already a directory: fine
+    assert run(vfs.listdir("d")) == ["f.txt"]
+    if vfs.caps.real_dirs:
+        run(vfs.mkdir("real"))
+        run(vfs.ensure_dir("real"))                # existing real dir: fine too
+        assert run(vfs.isdir("real"))
+
+
+def test_ensure_dir_marker_prefix_lists_as_directory(vfs: VFS) -> None:
+    """A marker-only prefix is a directory, and never a stray file entry."""
+    run(vfs.ensure_dir("empty"))
+    assert run(vfs.isdir("empty"))
+    assert run(vfs.exists("empty"))
+    assert not run(vfs.isfile("empty"))
+    assert run(vfs.info("empty"))["type"] == "directory"
+    assert run(vfs.listdir("")) == ["empty"]       # appears once, as a dir
+    assert run(vfs.listdir("empty")) == []         # nothing inside it
+    assert arun(vfs.iterdir("")) == ["/empty"]
+    assert arun(vfs.iterdir("", recursive=True)) == []
+    assert run(vfs.glob("**/*")) == []
+    assert run(vfs.usage("")) == 0
+    assert run(vfs.size("empty")) == 0
+
+
+def test_ensure_dir_marker_is_never_a_file_entry(vfs: VFS) -> None:
+    """Zero-byte markers are excluded from enumeration and byte totals."""
+    run(vfs.ensure_dir("d"))
+    run(vfs.writetext("d/keep.txt", "12345"))
+    run(vfs.ensure_dir("d"))                       # marker + a real child
+    assert run(vfs.listdir("d")) == ["keep.txt"]   # no "" / "/" phantom entry
+    assert run(vfs.usage("")) == 5                 # marker contributes 0 bytes
+    assert run(vfs.usage("d")) == 5
+    assert arun(vfs.iterdir("d", recursive=True)) == ["/d/keep.txt"]
+    got = {p: (sorted(d), sorted(f)) for p, d, f in arun(vfs.walk("d"))}
+    assert got == {"/d": ([], ["keep.txt"])}
+
+
+def test_ensure_dir_only_dir_survives_rmtree_and_removedir(vfs: VFS) -> None:
+    run(vfs.ensure_dir("a/b"))
+    run(vfs.removedir("a/b"))                      # empty: removable
+    assert not run(vfs.exists("a/b"))
+    assert run(vfs.isdir("a"))                     # parent still implied
+    run(vfs.ensure_dir("c/d/e"))
+    run(vfs.rmtree("c"))
+    assert not run(vfs.exists("c"))
+
+
+def test_ensure_dir_marker_not_copied_as_a_file(vfs: VFS) -> None:
+    """copy_tree enumerates; the marker must not become a destination object."""
+    run(vfs.ensure_dir("src"))
+    run(vfs.writetext("src/f.txt", "x"))
+    run(vfs.copy_tree("src", "dst"))
+    assert run(vfs.readtext("dst/f.txt")) == "x"
+    assert run(vfs.listdir("dst")) == ["f.txt"]
+    assert run(vfs.usage("dst")) == 1
+    run(vfs.ensure_dir("dst"))                     # and dst is a real directory
+    assert run(vfs.isdir("dst"))
+
+
+def test_ensure_dir_rejects_traversal(vfs: VFS) -> None:
+    for bad in ("../escape", "/../escape", "a/../../escape"):
+        with pytest.raises(InvalidPath):
+            run(vfs.ensure_dir(bad))
+
+
+def test_ensure_dir_rejects_file_in_parent_component(vfs: VFS) -> None:
+    run(vfs.writetext("afile", "x"))
+    with pytest.raises(NotADirectory):
+        run(vfs.ensure_dir("afile/sub"))
+    assert run(vfs.readtext("afile")) == "x"
+
+
+def test_ensure_dir_marks_parents_so_they_survive(vfs: VFS) -> None:
+    """ensure_dir(a/b/c) then removing c leaves a/b a directory, as makedirs does."""
+    run(vfs.ensure_dir("a/b/c"))
+    run(vfs.removedir("a/b/c"))
+    assert not run(vfs.exists("a/b/c"))
+    assert run(vfs.isdir("a/b"))
+    run(vfs.removedir("a/b"))
+    assert run(vfs.isdir("a")) and not run(vfs.exists("a/b"))
+
+
+def test_ensure_dir_rmtree_removes_markers_without_trace(vfs: VFS) -> None:
+    run(vfs.ensure_dir("t/a/b"))
+    run(vfs.ensure_dir("t/empty"))
+    run(vfs.writetext("t/f.txt", "zz"))
+    run(vfs.rmtree("t"))
+    assert not run(vfs.exists("t")) and run(vfs.listdir("")) == []
+    assert run(vfs.usage("")) == 0
+
+
+def test_ensure_dir_scoped_user_view_stays_inside_its_root() -> None:
+    """A per-user VFS writing markers must not leak into a sibling's prefix."""
+    import vfs as vfs_mod
+    backend = AsyncMemoryObjectStore()
+    alice = vfs_mod.user_vfs(backend, "alice")
+    bob = vfs_mod.user_vfs(backend, "bob")
+    run(alice.ensure_dir("uploads"))
+    run(bob.ensure_dir("uploads"))
+    assert run(alice.listdir("")) == ["uploads"]
+    assert run(bob.listdir("")) == ["uploads"]
+    assert run(alice.usage("")) == 0 and run(bob.usage("")) == 0
+    keys = sorted(backend._objects)
+    assert keys == ["users/alice/uploads/", "users/bob/uploads/"]
 
 
 # ---------------------------------------------------------------- listing
@@ -438,10 +586,13 @@ def test_user_vfs_helper_rejects_bad_ids() -> None:
 
 # ---------------------------------------------------------------- capabilities
 def test_capabilities_are_truthful_for_backend(vfs: VFS) -> None:
-    if isinstance(vfs._backend, AsyncMemoryObjectStore):
-        assert vfs.caps.real_dirs is False and vfs.caps.native_rename is False
-    else:
-        assert vfs.caps.real_dirs is True and vfs.caps.native_rename is True and vfs.caps.atomic_write
+    c = vfs.caps
+    if c.real_dirs:                        # local disk: full capability set
+        assert c.native_rename and c.atomic_write and c.ranged_read \
+            and c.cheap_dir_stat
+    else:                                  # object stores: no dirs, no rename
+        assert not c.native_rename and not c.cheap_dir_stat
+        assert c.atomic_write and c.ranged_read
 
 
 def test_object_store_has_no_rename(vfs: VFS) -> None:

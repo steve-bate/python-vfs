@@ -8,9 +8,9 @@ from typing import Any, Coroutine, TypeVar
 
 import pytest
 
-from vfs import (AsyncMemoryObjectStore, InvalidPath, LocalBackend, NotFound,
-                  SyncInEventLoop, SyncVFS, VFS, bind, current, open_vfs,
-                  sync_vfs, unbind, user_vfs)
+from vfs import (AsyncMemoryObjectStore, InvalidPath, FileSystemBackend,
+                  NotFound, SyncInEventLoop, SyncVFS, VFS, bind, current,
+                  open_vfs, sync_vfs, unbind, user_vfs)
 
 
 T = TypeVar("T")
@@ -22,7 +22,7 @@ def run(coro: Coroutine[Any, Any, T]) -> T:
 
 # ------------------------------------------------------------------- sync facade
 def test_sync_facade_matches_async_semantics(tmp_path: pathlib.Path) -> None:
-    vfs = VFS(LocalBackend(str(tmp_path)))
+    vfs = VFS(FileSystemBackend(str(tmp_path)))
     s = SyncVFS(vfs)
     try:
         s.writetext("d/f.txt", "hello")
@@ -44,18 +44,35 @@ def test_sync_facade_matches_async_semantics(tmp_path: pathlib.Path) -> None:
 
 
 def test_sync_facade_context_manager(tmp_path: pathlib.Path) -> None:
-    with SyncVFS(VFS(LocalBackend(str(tmp_path)))) as s:
+    with SyncVFS(VFS(FileSystemBackend(str(tmp_path)))) as s:
         s.writetext("a.txt", "x")
         assert s.readtext("a.txt") == "x"
 
 
 def test_sync_file_object(tmp_path: pathlib.Path) -> None:
-    with SyncVFS(VFS(LocalBackend(str(tmp_path)))) as s:
+    with SyncVFS(VFS(FileSystemBackend(str(tmp_path)))) as s:
         with s.open("f.txt", "w") as f:
             f.write("line1\n")
             f.write("line2\n")
         with s.open("f.txt", "r") as f:
             assert list(f) == ["line1\n", "line2\n"]
+
+
+def test_sync_facade_ensure_dir(tmp_path: pathlib.Path) -> None:
+    """ensure_dir works through the sync facade too (both backends)."""
+    for backend in (FileSystemBackend(str(tmp_path / "d")), AsyncMemoryObjectStore()):
+        s = SyncVFS(VFS(backend))
+        try:
+            s.ensure_dir("uploads/photos")
+            s.ensure_dir("uploads/photos")             # idempotent
+            assert s.isdir("uploads/photos")
+            assert s.listdir("uploads") == ["photos"]
+            assert s.usage("") == 0                    # marker-only: no bytes
+            s.writetext("uploads/photos/p.jpg", "x")
+            assert s.listdir("uploads/photos") == ["p.jpg"]
+            assert s.usage("") == 1
+        finally:
+            s.close()
 
 
 def test_sync_open_inside_loop_raises() -> None:
@@ -96,7 +113,7 @@ def test_sync_facade_in_thread_pool() -> None:
 
 def test_sync_facade_is_concurrency_safe_across_threads(tmp_path: pathlib.Path) -> None:
     """Each SyncVFS owns its loop; two of them in two threads must not interfere."""
-    backend = LocalBackend(str(tmp_path))
+    backend = FileSystemBackend(str(tmp_path))
 
     def worker(user: str) -> None:
         vfs = user_vfs(backend, user)

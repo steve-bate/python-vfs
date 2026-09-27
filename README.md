@@ -3,14 +3,15 @@
 Answer to: *"how difficult is it to write a minimalist custom library for this,
 filesystem-only but with a pluggable backend like an object store?"*
 
-Measured result: **~1,074 lines of library code** across 6 modules, of which the
-core is 423 and the backend interface + two backends are 334. Tests: 772 lines.
+The core is small enough to read in one sitting and fully testable: a single
+containment choke point, an async-native core with a sync facade, and two
+backends behind one protocol.
 
 ## Install / develop
 
 ```bash
 uv sync --all-extras     # installs vfs + dev + example deps
-uv run pytest            # 148 passed, 2 skipped
+uv run pytest
 uv run mypy              # strict, clean
 ```
 
@@ -23,7 +24,7 @@ dependency group. All tool config (pytest, mypy) is in `pyproject.toml`.
 `fs` (PyFilesystem2) and `fsspec` both leak their root through symlinks, and
 fsspec shares one cached filesystem instance and one transaction flag across all
 users. Neither treats "the current user's root" as a first-class thing. This
-library does, in ~1000 lines, and it is testable in full.
+library does, and it is testable in full.
 
 ## Design rules
 
@@ -38,8 +39,8 @@ library does, in ~1000 lines, and it is testable in full.
    normalises a public path into a backend key and rejects escapes and control
    characters. Every method goes through it. The backend re-checks with
    `realpath` — defence in depth.
-3. **Symlink policy is configurable; containment is not.** `LocalBackend` takes
-   `symlinks="skip"` (default) or `"follow"`. The knob decides only whether
+3. **Symlink policy is configurable; containment is not.** `FileSystemBackend`
+   takes `symlinks="skip"` (default) or `"follow"`. The knob decides only whether
    symlinks *inside* the root are invisible or usable as the file/dir they point
    at; a link resolving outside the root is refused in both modes, and in
    `"follow"` mode `delete` removes the link itself rather than its target. The
@@ -56,48 +57,63 @@ library does, in ~1000 lines, and it is testable in full.
    guessing; `move()` becomes rename on disk and copy+delete on an object store.
 7. **Honest errors.** One exception vocabulary, raised by core *and* backends, so
    `except vfs.NotFound` works regardless of storage. No raw `OSError` leaking.
+8. **A portable directory seam.** `mkdir` is strict (impossible where empty
+   directories cannot exist); `ensure_dir` is the idempotent companion that works
+   on every backend — `makedirs` on disk, a zero-byte `key + "/"` marker object
+   on an object store. A marker is a directory placeholder, never a file: it is
+   excluded from `listdir`, `iterdir`, `usage()` and `copy_tree`, so app code
+   pre-creating an upload directory never branches on the backend.
 
 ## Layout
 
 ```
 src/vfs/          the package (src layout)
-tests/             conformance (x2 backends), security, facade
-examples/app.py    the same service mounted in Flask AND ASGI
+tests/            conformance (memory | local | s3), security, facade
+examples/         flask-app.py (per-user roots; backend from TOML)
 ```
 
-| File | Lines | Role |
-|---|---|---|
-| `errors.py` | 39 | one exception vocabulary, shared by core and backends |
-| `backend.py` | 334 | `Backend` protocol, `Capabilities`, `LocalBackend`, `AsyncMemoryObjectStore` |
-| `core.py` | 423 | `VFS`: paths, metadata, listing, read/write, dirs, move, subdir |
-| `sync.py` | 184 | `SyncVFS` facade + sync file objects |
-| `context.py` | 58 | per-request binding via `ContextVar` |
-| `__init__.py` | 36 | public surface + `user_vfs()` helper |
+| File | Role |
+|---|---|
+| `errors.py` | one exception vocabulary, shared by core and backends |
+| `backend.py` | `Backend` protocol, `Capabilities`, `AsyncMemoryObjectStore` |
+| `filesystem.py` | `FileSystemBackend` — POSIX directories (alias: `LocalBackend`) |
+| `s3.py` | `S3Backend` — any S3 API endpoint (optional `vfs[s3]` extra: boto3) |
+| `core.py` | `VFS`: paths, metadata, listing, read/write, dirs, move, subdir |
+| `sync.py` | `SyncVFS` facade + sync file objects |
+| `context.py` | per-request binding via `ContextVar` |
+| `__init__.py` | public surface + `user_vfs()` helper |
 
 ## Implementing a new backend
 
 Five methods and one capability flag set: `list`, `stat`, `read`, `write`,
-`delete`, plus `scope` (trivial for flat key spaces). `list()` must never raise
-for a missing prefix — it is the existence probe, because object stores have no
-directories to stat. That is the whole contract; it is why the object-store
-backend is 90 lines.
+`delete`, plus `ensure_dir` and `scope` (trivial for flat key spaces). `list()`
+must never raise for a missing prefix — it is the existence probe, because object
+stores have no directories to stat. That is the whole contract; it is why the
+object-store backend is tiny.
+
+`ensure_dir(key)` is where the two storage shapes meet: implement it as
+`makedirs(exist_ok=True)` when the backend has real directories, and as a
+zero-byte `key + "/"` marker object when it does not. Markers must be skipped
+when listing, so they never surface as files (they would otherwise inflate
+`usage()` and get copied by `copy_tree`).
 
 ## Usage
 
 ```python
-# ASGI
-async def handler(vfs: VFS) -> str:
-    await vfs.writetext("notes.txt", "hello")
-    return await vfs.readtext("notes.txt")
+import vfs
 
-# Flask (sync, same semantics)
-@app.get("/files/<user>")
-def listing(user: str):
-    vfs = sync_vfs()                 # bound by middleware
-    return jsonify(vfs.listdir(""))
+# Per-user root (the usual entry point for a service)
+backend = vfs.FileSystemBackend("/srv/vfs-store")
+user_fs = vfs.user_vfs(backend, "alice")     # rooted at users/alice
+
+async def handler() -> str:
+    await user_fs.writetext("notes.txt", "hello")
+    return await user_fs.readtext("notes.txt")
 ```
 
-Middleware binds the per-request root:
+Ambient binding lets middleware root a request without threading the VFS through
+every call — `bind()` in middleware, `vfs.sync_vfs()` in the handler (see
+`examples/flask-app.py`):
 
 ```python
 import vfs
@@ -113,16 +129,20 @@ def unbind_vfs(exc=None):
 
 ## Verified
 
-- `uv run pytest`: every conformance test runs against **both** backends (local
-  disk and object-store-shaped), plus the security suite.
+- `uv run pytest`: every conformance test runs against all three backends (local
+  disk, in-memory object store, and S3 via moto), plus the security and facade
+  suites.
 - `uv run mypy`: strict, clean across all modules.
-- Real HTTP: Flask dev server on local disk and uvicorn on the object store both
-  serve GET/PUT/DELETE/list, return 400 for `../` and `%2e%2e` traversal, 404 for
-  missing files, and keep two users' files separate.
+- Real HTTP: `examples/flask-app.py` served live against both the filesystem and
+  an S3 endpoint. It keeps two users' files separate (bob listing alice's area
+  returns `[]`, reading her file 404s) and rejects a traversal that reaches it
+  with `400 InvalidPath` — note a client like curl pre-normalises `../`, so only
+  an un-normalised request (`curl --path-as-is`) hits the gate; the normalised
+  one is a 404 from routing.
 
 ### Symlink policy
 
-`LocalBackend(root, symlinks="skip" | "follow")` — default `"skip"`:
+`FileSystemBackend(root, symlinks="skip" | "follow")` — default `"skip"`:
 
 | Policy | In-root symlink | Out-of-root symlink |
 |---|---|---|
@@ -132,16 +152,19 @@ def unbind_vfs(exc=None):
 Containment does not vary by mode: nothing under the root ever reads, writes or
 deletes through a link that resolves outside it.
 
-### Running the example
+### Running the examples
 
 ```bash
-uv run flask --app examples.app:flask_app run --port 5001   # sync, local disk
-uv run python -m uvicorn examples.app:asgi_app --port 5002  # async, object store
-uv run python -m examples.app                               # both facades, in-process
+# Per-user roots, Flask + the sync facade; backend chosen by VFS_BACKEND
+uv run flask --app examples.flask-app:flask_app run --port 5001
+uv run python -m examples.flask-app        # in-process demo, no server
+VFS_BACKEND=s3 uv run flask --app examples.flask-app:flask_app run --port 5001
 ```
 
-`VFS_BACKEND=memory` switches to the object-store backend;
-`VFS_ROOT=/path` sets the local storage root.
+`examples/flask-app.toml` holds the storage parameters (`[fs]` root, `[s3]`
+endpoint/credentials). `vfs.s3.S3Backend` in the package is a complete `Backend`
+implementation over boto3 (any S3 endpoint: AWS, MinIO, R2) — install with the
+`vfs[s3]` extra.
 
 ## Honest limits
 

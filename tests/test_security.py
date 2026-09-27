@@ -7,7 +7,7 @@ from typing import Any, AsyncIterator, Coroutine, TypeVar
 
 import pytest
 
-from vfs import InvalidPath, LocalBackend, NotFound, Unsupported, VFS
+from vfs import InvalidPath, FileSystemBackend, NotFound, Unsupported, VFS
 
 T = TypeVar("T")
 
@@ -42,14 +42,14 @@ def world(tmp_path: Path) -> Path:
 
 
 def test_symlink_to_outside_cannot_be_read(world: Path) -> None:
-    backend = LocalBackend(str(world / "users"))
+    backend = FileSystemBackend(str(world / "users"))
     alice = VFS(backend, "alice")
     with pytest.raises((Unsupported, NotFound, InvalidPath)):
         run(alice.read("link_out/global.txt"))
 
 
 def test_symlink_to_other_user_cannot_be_read(world: Path) -> None:
-    backend = LocalBackend(str(world / "users"))
+    backend = FileSystemBackend(str(world / "users"))
     alice = VFS(backend, "alice")
     with pytest.raises((Unsupported, NotFound, InvalidPath)):
         run(alice.read("link_bob/bob-secret.txt"))
@@ -62,7 +62,7 @@ def test_scope_escape_raises_unsupported_not_invalid_path(world: Path) -> None:
     resolves out of the scoped root is a *storage* problem and fails in the
     backend. `scope()` is the direct expression of that check.
     """
-    backend = LocalBackend(str(world / "users"))
+    backend = FileSystemBackend(str(world / "users"))
     scoped = backend.scope("alice")
     with pytest.raises(Unsupported):
         run(scoped.write("link_out/pwned.txt", b"x"))
@@ -70,7 +70,7 @@ def test_scope_escape_raises_unsupported_not_invalid_path(world: Path) -> None:
 
 
 def test_symlinks_are_not_enumerated(world: Path) -> None:
-    backend = LocalBackend(str(world / "users"))
+    backend = FileSystemBackend(str(world / "users"))
     alice = VFS(backend, "alice")
     assert run(alice.listdir("")) == ["own.txt"]          # links are invisible
     assert not [p for p in arun(alice.iterdir("", recursive=True)) if "link" in p]
@@ -78,14 +78,14 @@ def test_symlinks_are_not_enumerated(world: Path) -> None:
 
 def test_symlink_in_parent_component_is_blocked(world: Path) -> None:
     os.symlink(world / "outside", world / "users" / "alice" / "d")
-    backend = LocalBackend(str(world / "users"))
+    backend = FileSystemBackend(str(world / "users"))
     alice = VFS(backend, "alice")
     with pytest.raises((Unsupported, NotFound)):
         run(alice.read("d/global.txt"))
 
 
 def test_write_through_symlinked_dir_is_blocked(world: Path) -> None:
-    backend = LocalBackend(str(world / "users"))
+    backend = FileSystemBackend(str(world / "users"))
     alice = VFS(backend, "alice")
     with pytest.raises((Unsupported, NotFound)):
         run(alice.write("link_out/pwned.txt", b"x"))
@@ -93,21 +93,21 @@ def test_write_through_symlinked_dir_is_blocked(world: Path) -> None:
 
 
 def test_backend_root_rmtree_is_refused(world: Path) -> None:
-    backend = LocalBackend(str(world / "users"))
+    backend = FileSystemBackend(str(world / "users"))
     with pytest.raises(Unsupported):
         run(backend.rmtree(""))
     assert (world / "users" / "bob" / "bob-secret.txt").exists()
 
 
 def test_vfs_root_rmtree_is_refused(world: Path) -> None:
-    alice = VFS(LocalBackend(str(world / "users")), "alice")
+    alice = VFS(FileSystemBackend(str(world / "users")), "alice")
     with pytest.raises(Exception):
         run(alice.rmtree(""))
 
 
 def test_subdir_root_is_relative_to_its_own_root(world: Path) -> None:
     """The critical multi-tenant property: a rooted view cannot see siblings."""
-    backend = LocalBackend(str(world / "users"))
+    backend = FileSystemBackend(str(world / "users"))
     alice = VFS(backend, "alice")
     sub = run(alice.subdir("."))
     assert run(sub.readtext("own.txt")) == "alice own"
@@ -117,7 +117,7 @@ def test_subdir_root_is_relative_to_its_own_root(world: Path) -> None:
 
 
 def test_repeated_dotdot_cannot_walk_out(world: Path) -> None:
-    backend = LocalBackend(str(world / "users"))
+    backend = FileSystemBackend(str(world / "users"))
     alice = VFS(backend, "alice")
     for bad in ("../../outside/global.txt", "a/../../../outside/global.txt",
                 "./.././../outside/global.txt"):
@@ -131,7 +131,7 @@ def test_traversal_raises_invalid_path_specifically(world: Path) -> None:
     `_check_key` rejects the escape before any backend call, so the failure must
     be InvalidPath rather than a storage-level NotFound/Unsupported.
     """
-    alice = VFS(LocalBackend(str(world / "users")), "alice")
+    alice = VFS(FileSystemBackend(str(world / "users")), "alice")
     for bad in ("../bob/bob-secret.txt", "/../bob/bob-secret.txt",
                 "a/../../bob/bob-secret.txt", "..", "../.."):
         with pytest.raises(InvalidPath):
@@ -146,7 +146,7 @@ def test_absolute_path_is_rooted_not_system(world: Path) -> None:
     containment guarantee is that the system path is unreachable, whichever
     exception reports it.
     """
-    backend = LocalBackend(str(world / "users"))
+    backend = FileSystemBackend(str(world / "users"))
     alice = VFS(backend, "alice")
     assert run(alice.readtext("/own.txt")) == "alice own"
     with pytest.raises(NotFound):
@@ -157,7 +157,7 @@ def test_absolute_path_is_rooted_not_system(world: Path) -> None:
 
 
 def test_null_and_control_bytes_rejected(world: Path) -> None:
-    alice = VFS(LocalBackend(str(world / "users")), "alice")
+    alice = VFS(FileSystemBackend(str(world / "users")), "alice")
     for bad in ("a\x00b", "a\rb", "a\x1fb"):
         with pytest.raises(InvalidPath):
             run(alice.write(bad, b"x"))
@@ -167,7 +167,7 @@ def test_hard_link_inside_root_is_just_a_file(world: Path) -> None:
     """Hard links cannot escape the root; they are the same inode inside it."""
     os.link(world / "users" / "bob" / "bob-secret.txt",
             world / "users" / "alice" / "hardlink.txt")
-    alice = VFS(LocalBackend(str(world / "users")), "alice")
+    alice = VFS(FileSystemBackend(str(world / "users")), "alice")
     # alice can read it because it lives in her root — this is a storage-admin
     # concern, not a VFS escape: document rather than pretend to block it.
     assert run(alice.readtext("hardlink.txt")) == "BOB SECRET"
@@ -175,7 +175,7 @@ def test_hard_link_inside_root_is_just_a_file(world: Path) -> None:
 
 def test_user_vfs_isolates_two_users(world: Path) -> None:
     import vfs
-    backend = LocalBackend(str(world / "users"))
+    backend = FileSystemBackend(str(world / "users"))
     a = vfs.user_vfs(backend, "alice")
     b = vfs.user_vfs(backend, "bob")
     run(a.write("f.txt", b"from alice"))
@@ -188,12 +188,12 @@ def test_user_vfs_isolates_two_users(world: Path) -> None:
 # ------------------------------------------------- symlink policy ("skip"/"follow")
 def test_unknown_symlink_policy_is_rejected(world: Path) -> None:
     with pytest.raises(Unsupported):
-        LocalBackend(str(world / "users"), symlinks="sideways")
+        FileSystemBackend(str(world / "users"), symlinks="sideways")
 
 
 def test_skip_mode_hides_links_recursively(world: Path) -> None:
     """The skip policy is uniform: shallow *and* recursive listing agree."""
-    alice = VFS(LocalBackend(str(world / "users")), "alice")
+    alice = VFS(FileSystemBackend(str(world / "users")), "alice")
     assert run(alice.listdir("")) == ["own.txt"]
     assert arun(alice.iterdir("", recursive=True)) == ["/own.txt"]
     assert run(alice.usage("")) == len("alice own")
@@ -202,14 +202,14 @@ def test_skip_mode_hides_links_recursively(world: Path) -> None:
 def test_follow_mode_lists_and_reads_in_root_link(world: Path) -> None:
     """An in-root link behaves as its target in follow mode; scope still holds."""
     os.symlink("own.txt", world / "users" / "alice" / "alias.txt")
-    alice = VFS(LocalBackend(str(world / "users"), symlinks="follow"), "alice")
+    alice = VFS(FileSystemBackend(str(world / "users"), symlinks="follow"), "alice")
     assert run(alice.readtext("alias.txt")) == "alice own"
     assert run(alice.listdir("")) == ["alias.txt", "own.txt"]
 
 
 def test_follow_mode_still_refuses_out_of_root_link(world: Path) -> None:
     """Containment is not configurable: follow() applies to in-root links only."""
-    alice = VFS(LocalBackend(str(world / "users"), symlinks="follow"), "alice")
+    alice = VFS(FileSystemBackend(str(world / "users"), symlinks="follow"), "alice")
     assert run(alice.listdir("")) == ["own.txt"]        # escaping link invisible
     with pytest.raises((Unsupported, NotFound, InvalidPath)):
         run(alice.read("link_bob/bob-secret.txt"))
@@ -221,7 +221,7 @@ def test_follow_mode_still_refuses_out_of_root_link(world: Path) -> None:
 def test_follow_mode_delete_unlinks_the_link_not_the_target(world: Path) -> None:
     """`delete` removes the link itself; the target survives."""
     os.symlink("own.txt", world / "users" / "alice" / "alias.txt")
-    alice = VFS(LocalBackend(str(world / "users"), symlinks="follow"), "alice")
+    alice = VFS(FileSystemBackend(str(world / "users"), symlinks="follow"), "alice")
     run(alice.remove("alias.txt"))
     assert not (world / "users" / "alice" / "alias.txt").is_symlink()
     assert run(alice.readtext("own.txt")) == "alice own"
@@ -233,7 +233,7 @@ def test_follow_mode_write_clobbers_link_not_target(tmp_path: Path) -> None:
     root.mkdir()
     (root / "real.txt").write_text("REAL")
     os.symlink("real.txt", root / "alias.txt")
-    backend = LocalBackend(str(root), symlinks="follow")
+    backend = FileSystemBackend(str(root), symlinks="follow")
     run(backend.write("alias.txt", b"NEW"))
     assert (root / "real.txt").read_text() == "REAL"
     assert not (root / "alias.txt").is_symlink()
@@ -242,7 +242,7 @@ def test_follow_mode_write_clobbers_link_not_target(tmp_path: Path) -> None:
 def test_skip_mode_delete_of_link_leaves_target_untouched(world: Path) -> None:
     """Skip mode never resolves a link for delete either."""
     os.symlink("own.txt", world / "users" / "alice" / "alias.txt")
-    alice = VFS(LocalBackend(str(world / "users")), "alice")
+    alice = VFS(FileSystemBackend(str(world / "users")), "alice")
     assert run(alice.readtext("own.txt")) == "alice own"
     with pytest.raises((NotFound, Unsupported, InvalidPath)):
         run(alice.remove("alias.txt"))
@@ -258,7 +258,7 @@ def test_symlink_loop_is_not_found_not_oserror(world: Path) -> None:
     os.symlink("loop", world / "users" / "alice" / "loop")
     os.symlink("missing.txt", world / "users" / "alice" / "dangling")
     for policy in ("skip", "follow"):
-        alice = VFS(LocalBackend(str(world / "users"), symlinks=policy), "alice")
+        alice = VFS(FileSystemBackend(str(world / "users"), symlinks=policy), "alice")
         for name in ("loop", "dangling"):
             with pytest.raises(NotFound):
                 run(alice.read(name))
@@ -274,7 +274,7 @@ def test_upload_filenames_as_keys_are_validated(world: Path) -> None:
     user-id validator that `user_vfs()` applies to the root component.
     """
     import vfs
-    backend = LocalBackend(str(world / "users"))
+    backend = FileSystemBackend(str(world / "users"))
     alice = VFS(backend, "alice")
     for bad in ("../bob/bob-secret.txt", "..", "a/b/../..", "/../bob/x",
                 "..\\bob\\bob-secret.txt", "nested/../../escape.txt"):

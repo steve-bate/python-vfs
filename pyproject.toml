@@ -32,11 +32,14 @@ examples = [
     "boto3>=1.28",                           # S3 backend (examples/s3_backend.py)
     "tomli>=2.0; python_version < '3.11'",   # TOML parsing below 3.11
 ]
+# The library's own S3 backend (vfs.s3). The library core stays stdlib-only.
+s3 = ["boto3>=1.28"]
 
 [dependency-groups]
 dev = [
     "pytest>=8.0",
     "mypy>=1.11",
+    "moto[s3]>=5.2.3",
 ]
 
 [tool.hatch.build.targets.wheel]

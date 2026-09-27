@@ -1,0 +1,538 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vfs — flask-app demo</title>
+<style>
+  :root {
+    --bg: #0f1117; --panel: #171a23; --panel2: #1d212d; --line: #2a2f3d;
+    --text: #e6e9f0; --muted: #9aa3b5; --accent: #6ea8fe; --accent2: #7ee2b8;
+    --danger: #ff7b72; --warn: #e3b341; --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  header {
+    display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+    padding: 18px 28px; border-bottom: 1px solid var(--line); background: var(--panel);
+  }
+  header h1 { margin: 0; font-size: 19px; letter-spacing: .2px; }
+  header h1 b { color: var(--accent); font-weight: 700; }
+  .badge {
+    font: 11px/1 var(--mono); color: var(--muted); border: 1px solid var(--line);
+    padding: 5px 9px; border-radius: 999px; background: var(--panel2);
+  }
+  .badge.ok { color: var(--accent2); }
+  .badge.err { color: var(--danger); }
+  main {
+    display: grid; grid-template-columns: 280px 1fr; gap: 22px;
+    padding: 22px 28px; max-width: 1200px; margin: 0 auto;
+  }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 12px; padding: 18px; margin-bottom: 18px;
+  }
+  .card h2 {
+    margin: 0 0 12px; font-size: 12px; text-transform: uppercase;
+    letter-spacing: 1.2px; color: var(--muted); font-weight: 600;
+  }
+  .users { display: flex; flex-wrap: wrap; gap: 8px; }
+  .users button, .users input {
+    font: 13px var(--mono); padding: 8px 14px; border-radius: 8px;
+    border: 1px solid var(--line); background: var(--panel2); color: var(--text);
+    cursor: pointer;
+  }
+  .users button:hover { border-color: var(--accent); }
+  .users button.active { background: var(--accent); color: #10131a; border-color: var(--accent); font-weight: 600; }
+  .users input { width: 120px; cursor: text; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .crumbs { font: 13px var(--mono); color: var(--muted); margin-bottom: 10px; }
+  .crumbs a { color: var(--accent); text-decoration: none; }
+  .crumbs a:hover { text-decoration: underline; }
+  .crumbs .sep { margin: 0 4px; color: var(--line); }
+  table { width: 100%; border-collapse: collapse; }
+  th {
+    text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: 1px;
+    color: var(--muted); padding: 8px 10px; border-bottom: 1px solid var(--line);
+  }
+  td { padding: 9px 10px; border-bottom: 1px solid var(--line); font-size: 14px; }
+  tr:hover td { background: var(--panel2); }
+  td.name { font-family: var(--mono); font-size: 13px; white-space: nowrap; }
+  td.name .nm { overflow-wrap: anywhere; display: inline; vertical-align: middle; }
+  td.name.dir .nm { color: var(--accent2); cursor: pointer; font-weight: 600; }
+  td.name.file .nm { cursor: pointer; }
+  td.dim { color: var(--muted); font: 12px var(--mono); }
+  .icon { margin-right: 6px; }
+  .empty { color: var(--muted); font-size: 14px; padding: 22px 8px; text-align: center; }
+  button.act {
+    font: 12px var(--mono); padding: 5px 10px; border-radius: 6px; cursor: pointer;
+    border: 1px solid var(--line); background: transparent; color: var(--muted);
+  }
+  button.act:hover { color: var(--text); border-color: var(--muted); }
+  button.act.danger:hover { color: var(--danger); border-color: var(--danger); }
+  button.primary {
+    font: 13px var(--mono); padding: 9px 16px; border-radius: 8px; cursor: pointer;
+    border: 1px solid var(--accent); background: var(--accent); color: #10131a; font-weight: 600;
+  }
+  button.primary:hover { filter: brightness(1.1); }
+  .dropzone {
+    border: 2px dashed var(--line); border-radius: 10px; padding: 22px;
+    text-align: center; color: var(--muted); cursor: pointer; transition: .15s;
+  }
+  .dropzone:hover, .dropzone.drag { border-color: var(--accent); color: var(--accent); }
+  .dropzone input { display: none; }
+  .usagebar { height: 6px; border-radius: 4px; background: var(--panel2); overflow: hidden; margin-top: 8px; }
+  .usagebar > div { height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent2)); width: 0; transition: width .3s; }
+  .kv { display: flex; justify-content: space-between; font: 12px var(--mono); color: var(--muted); }
+  .kv b { color: var(--text); font-weight: 600; }
+  select, input[type=text] {
+    font: 13px var(--mono); padding: 8px 10px; border-radius: 8px;
+    border: 1px solid var(--line); background: var(--panel2); color: var(--text);
+  }
+  .trace { max-height: 180px; overflow: auto; font: 11.5px/1.7 var(--mono); }
+  .trace .req { color: var(--accent); }
+  .trace .res2 { color: var(--accent2); }
+  .trace .res4 { color: var(--warn); }
+  .trace .res5 { color: var(--danger); }
+  #toast {
+    position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%);
+    background: var(--panel2); border: 1px solid var(--line); color: var(--text);
+    padding: 10px 18px; border-radius: 10px; font: 13px var(--mono);
+    opacity: 0; pointer-events: none; transition: opacity .25s; z-index: 10;
+    max-width: 80vw;
+  }
+  #toast.show { opacity: 1; }
+  #toast.err { border-color: var(--danger); color: var(--danger); }
+  dialog {
+    background: var(--panel); color: var(--text); border: 1px solid var(--line);
+    border-radius: 12px; padding: 0; width: min(680px, 92vw);
+  }
+  dialog::backdrop { background: rgba(0,0,0,.55); }
+  dialog .head {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 12px 16px; border-bottom: 1px solid var(--line); font: 13px var(--mono);
+  }
+  dialog .head button { background: none; border: none; color: var(--muted); cursor: pointer; font-size: 16px; }
+  dialog pre {
+    margin: 0; padding: 16px; overflow: auto; max-height: 60vh;
+    font: 12.5px/1.6 var(--mono); white-space: pre-wrap; word-break: break-word;
+  }
+  .formgrid { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+  .hint { font-size: 12px; color: var(--muted); margin-top: 8px; }
+  a.dl { color: var(--accent); text-decoration: none; font: 12px var(--mono); }
+  a.dl:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+<header>
+  <h1><b>vfs</b> — multi-tenant filesystem demo</h1>
+  <span class="badge" id="backendBadge">…</span>
+  <span class="badge" id="capsBadge" title="backend capabilities">…</span>
+</header>
+
+<main>
+  <!-- left column -->
+  <section>
+    <div class="card">
+      <h2>1 · Pick a user</h2>
+      <div class="users" id="users"></div>
+      <p class="hint">Each user is rooted at <code>users/&lt;id&gt;</code> — siblings are
+      structurally invisible, not just hidden. Try reading
+      <code>/files/bob</code> while logged in as alice.</p>
+    </div>
+
+    <div class="card">
+      <h2>2 · Storage usage</h2>
+      <div class="kv"><span>used</span><b id="usageBytes">—</b></div>
+      <div class="usagebar"><div id="usageFill"></div></div>
+      <p class="hint" style="margin-top:10px"><code>usage()</code> is the recursive byte total
+      under the user's root — the basis for a quota.</p>
+    </div>
+
+    <div class="card">
+      <h2>3 · Ambient binding check</h2>
+      <button class="primary" id="whoamiBtn">Run <code>/whoami/&lt;user&gt;</code></button>
+      <p class="hint">Writes <code>last-seen.txt</code> through the request-bound
+      <code>ContextVar</code> — the route never touches a VFS object.</p>
+    </div>
+
+    <div class="card">
+      <h2>Request trace</h2>
+      <div class="trace" id="trace"></div>
+    </div>
+  </section>
+
+  <!-- right column -->
+  <section>
+    <div class="card">
+      <h2>4 · Browse files</h2>
+      <div class="crumbs" id="crumbs"></div>
+      <table id="fileTable">
+        <thead><tr><th>Name</th><th>Type</th><th>Size</th><th>Modified</th><th></th></tr></thead>
+        <tbody id="fileRows"></tbody>
+      </table>
+      <div class="empty" id="emptyMsg" hidden>Directory is empty.</div>
+    </div>
+
+    <div class="card">
+      <h2>5 · Upload</h2>
+      <div class="dropzone" id="dropzone">
+        Drop a file here, or click to choose
+        <input type="file" id="fileInput">
+      </div>
+      <div class="formgrid">
+        <input type="text" id="uploadPath" placeholder="destination: name, folder/, or full path">
+        <button class="primary" id="uploadBtn">Upload</button>
+      </div>
+      <p class="hint" id="uploadHint">Pick a file, then press Upload. Leave the
+      field empty to land in the current directory with its own name.</p>
+      <p class="hint">POSTs multipart bytes to <code>/demo/upload/&lt;user&gt;</code>,
+      stored with <code>fs.write()</code> — works for text and binary.</p>
+    </div>
+
+    <div class="card">
+      <h2>6 · Create directory</h2>
+      <div class="formgrid" style="margin-top:0">
+        <input type="text" id="mkdirName" placeholder="directory name">
+        <button class="primary" id="mkdirBtn">mkdir</button>
+      </div>
+      <p class="hint">Creates the directory via <code>ensure_dir()</code> — a real
+      directory on local disk, a zero-byte <code>name/</code> marker object on
+      S3 — so empty folders work on every backend.</p>
+    </div>
+
+    <div class="card">
+      <h2>7 · Move / rename</h2>
+      <div class="formgrid" style="margin-top:0">
+        <input type="text" id="moveSrc" placeholder="src (e.g. /notes.txt)">
+        <input type="text" id="moveDst" placeholder="dst (e.g. /archive/notes.txt)">
+        <button class="primary" id="moveBtn">move</button>
+      </div>
+      <p class="hint">Native rename on local disk, copy+delete on the object store —
+      same API either way.</p>
+    </div>
+  </section>
+</main>
+
+<!-- file content modal -->
+<dialog id="fileDlg">
+  <div class="head"><span id="fileDlgTitle"></span><button onclick="fileDlg.close()">✕</button></div>
+  <pre id="fileDlgPre"></pre>
+</dialog>
+<dialog id="jsonDlg">
+  <div class="head"><span>response</span><button onclick="jsonDlg.close()">✕</button></div>
+  <pre id="jsonDlgPre"></pre>
+</dialog>
+
+<div id="toast"></div>
+
+<script>
+"use strict";
+/* ------------------------------------------------------------------ state */
+const state = { user: "", dir: "" };
+const $ = (id) => document.getElementById(id);
+const DEFAULT_USERS = ["alice", "bob", "carol"];
+
+/* ---------------------------------------------------------------- helpers */
+function fmtBytes(n) {
+  if (n == null) return "—";
+  if (n < 1024) return n + " B";
+  for (const u of ["KiB", "MiB", "GiB", "TiB"]) {
+    n /= 1024;
+    if (n < 1024) return n.toFixed(1) + " " + u;
+  }
+  return n.toFixed(1) + " PiB";
+}
+function fmtTime(t) {
+  if (!t) return "—";
+  const d = new Date(t * 1000);
+  const p = (x) => String(x).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ` +
+    `${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function toast(msg, isErr) {
+  const el = $("toast");
+  el.textContent = msg;
+  el.className = "show" + (isErr ? " err" : "");
+  clearTimeout(el._t);
+  el._t = setTimeout(() => (el.className = ""), 3500);
+}
+function trace(method, url, status) {
+  const line = document.createElement("div");
+  const cls = status < 300 ? "res2" : status < 500 ? "res4" : "res5";
+  line.innerHTML = `<span class="req">${method} ${url}</span> → <span class="${cls}">${status}</span>`;
+  $("trace").prepend(line);
+  while ($("trace").children.length > 60) $("trace").lastChild.remove();
+}
+async function api(method, url, opts = {}) {
+  const res = await fetch(url, { method, ...opts });
+  trace(method, url.replace(/^\/demo\/|(\/users\/[^/?]+)?/, m => m), res.status);
+  let body = null;
+  try { body = await res.json(); } catch { /* non-json */ }
+  if (!res.ok) {
+    const msg = (body && body.error) || res.status + " " + res.statusText;
+    toast(msg, true);
+    throw new Error(msg);
+  }
+  return body;
+}
+function join(dir, name) { return dir ? `${dir}/${name}` : name; }
+
+/* ------------------------------------------------------------- navigation */
+function pushUrl() {
+  const q = new URLSearchParams();
+  if (state.user) q.set("user", state.user);
+  if (state.dir) q.set("dir", state.dir);
+  history.replaceState(null, "", "?" + q.toString());
+}
+
+function setUser(u) {
+  state.user = u; state.dir = "";
+  document.querySelectorAll("#users button").forEach(b =>
+    b.classList.toggle("active", b.dataset.user === u));
+  pushUrl();
+  refresh();
+}
+
+/* ------------------------------------------------------------------- users */
+function renderUsers() {
+  const box = $("users");
+  box.innerHTML = "";
+  for (const u of DEFAULT_USERS) {
+    const b = document.createElement("button");
+    b.textContent = u; b.dataset.user = u;
+    b.onclick = () => setUser(u);
+    box.appendChild(b);
+  }
+  const input = document.createElement("input");
+  input.placeholder = "other user…";
+  input.onkeydown = (e) => {
+    if (e.key === "Enter" && input.value.trim()) setUser(input.value.trim());
+  };
+  box.appendChild(input);
+}
+
+/* ------------------------------------------------------------------ browse */
+async function refresh() {
+  if (!state.user) { $("crumbs").textContent = "Pick a user to start."; renderRows([]); return; }
+  try {
+    const data = await api("GET",
+      `/demo/browse/${encodeURIComponent(state.user)}?dir=${encodeURIComponent(state.dir)}`);
+    renderCrumbs();
+    renderRows(data.entries || []);
+    loadUsage();
+  } catch { /* toast already shown */ }
+}
+
+function renderCrumbs() {
+  const cr = $("crumbs");
+  const parts = state.dir.split("/").filter(Boolean);
+  let path = "";
+  cr.innerHTML = "";
+  const root = document.createElement("a");
+  root.textContent = `${state.user}:/`;
+  root.href = "#"; root.onclick = (e) => { e.preventDefault(); go(""); };
+  cr.appendChild(root);
+  for (const p of parts) {
+    path = join(path, p);
+    const sep = document.createElement("span"); sep.className = "sep"; sep.textContent = "›";
+    const a = document.createElement("a");
+    a.textContent = p; a.href = "#";
+    a.onclick = (e) => { e.preventDefault(); go(path); };
+    cr.appendChild(sep); cr.appendChild(a);
+  }
+}
+
+function renderRows(entries) {
+  const tb = $("fileRows");
+  tb.innerHTML = "";
+  $("emptyMsg").hidden = entries.length > 0;
+  $("fileTable").hidden = entries.length === 0;
+  for (const e of entries) {
+    const tr = document.createElement("tr");
+    const nameTd = document.createElement("td");
+    nameTd.className = "name " + (e.is_dir ? "dir" : "file");
+    nameTd.innerHTML = e.is_dir ? "📁" : "📄";
+    nameTd.innerHTML += ` <span class="nm">${e.name}</span>`;
+    nameTd.onclick = () => {
+      if (e.is_dir) go(join(state.dir, e.name));
+      else viewFile(e);
+    };
+    const type = document.createElement("td");
+    type.className = "dim"; type.textContent = e.is_dir ? "directory" : "file";
+    const size = document.createElement("td");
+    size.className = "dim"; size.textContent = e.is_dir ? "" : fmtBytes(e.size);
+    const mtime = document.createElement("td");
+    mtime.className = "dim"; mtime.textContent = fmtTime(e.mtime);
+    const ops = document.createElement("td");
+    ops.style.textAlign = "right"; ops.style.whiteSpace = "nowrap";
+    if (!e.is_dir) {
+      const dl = document.createElement("a");
+      dl.className = "dl"; dl.textContent = "download";
+      dl.href = `/demo/raw/${encodeURIComponent(state.user)}/${encodeURI(join(state.dir, e.name).replace(/^\/+/, ""))}`;
+      dl.setAttribute("download", e.name);
+      ops.appendChild(dl);
+    }
+    const del = document.createElement("button");
+    del.className = "act danger"; del.textContent = "delete"; del.style.marginLeft = "8px";
+    del.onclick = () => deleteEntry(e);
+    ops.appendChild(del);
+    tr.append(nameTd, type, size, mtime, ops);
+    tb.appendChild(tr);
+  }
+}
+
+function go(dir) {
+  state.dir = dir;
+  pushUrl();
+  refresh();
+}
+
+/* -------------------------------------------------------------- operations */
+async function loadUsage() {
+  try {
+    const d = await api("GET", `/usage/${encodeURIComponent(state.user)}`);
+    $("usageBytes").textContent = fmtBytes(d.bytes);
+    // a 1 MiB reference bar; the demo has no real quota configured
+    const pct = Math.min(100, (d.bytes / (1024 * 1024)) * 100);
+    $("usageFill").style.width = pct + "%";
+  } catch { $("usageBytes").textContent = "—"; }
+}
+
+async function upload() {
+  if (!state.user) return toast("pick a user first", true);
+  const input = $("fileInput");
+  const f = input.files[0];
+  if (!f) return toast("choose a file", true);
+  const raw = $("uploadPath").value.trim();   // "", "name", "folder/", or "a/b.txt"
+  const form = new FormData();
+  form.append("path", raw);
+  form.append("file", f);
+  await api("POST", `/demo/upload/${encodeURIComponent(state.user)}`,
+    { body: form });   // browser sets the multipart boundary
+  toast(`uploaded ${f.name}`);
+  input.value = "";
+  $("uploadPath").value = "";
+  refresh();
+}
+
+async function mkdir() {
+  if (!state.user) return toast("pick a user first", true);
+  const name = $("mkdirName").value.trim();
+  if (!name) return toast("enter a directory name", true);
+  const form = new FormData();
+  form.append("name", name);
+  form.append("dir", state.dir);
+  try {
+    await api("POST", `/demo/mkdir/${encodeURIComponent(state.user)}`, { body: form });
+    toast(`created /${join(state.dir, name)}`);
+    $("mkdirName").value = "";
+    refresh();
+  } catch (e) { /* Unsupported surfaces as toast */ }
+}
+
+async function deleteEntry(e) {
+  const p = "/" + join(state.dir, e.name);
+  if (!confirm(`Delete ${p}${e.is_dir ? " and everything under it" : ""}?`)) return;
+  const form = new FormData();
+  form.append("path", p);
+  try {
+    await api("POST", `/demo/delete/${encodeURIComponent(state.user)}`, { body: form });
+    toast(`deleted ${p}`);
+    refresh();
+  } catch { }
+}
+
+async function move() {
+  if (!state.user) return toast("pick a user first", true);
+  const src = $("moveSrc").value.trim(), dst = $("moveDst").value.trim();
+  if (!src || !dst) return toast("enter src and dst", true);
+  const form = new FormData();
+  form.append("src", src); form.append("dst", dst);
+  try {
+    await api("POST", `/demo/move/${encodeURIComponent(state.user)}`, { body: form });
+    toast(`moved ${src} → ${dst}`);
+    $("moveSrc").value = ""; $("moveDst").value = "";
+    refresh();
+  } catch { }
+}
+
+async function viewFile(e) {
+  const p = join(state.dir, e.name);
+  if (e.size > 512 * 1024) return toast("file too large to preview (>512 KiB)", true);
+  try {
+    const text = await $readText(p);
+    $("fileDlgTitle").textContent = `${state.user}:/${p}  ·  ${fmtBytes(e.size)}`;
+    $("fileDlgPre").textContent = text;
+    $("fileDlg").showModal();
+  } catch { }
+}
+
+async function $readText(p) {
+  const res = await fetch(
+    `/files/${encodeURIComponent(state.user)}/${encodeURI(p.replace(/^\/+/, ""))}`);
+  trace("GET", `/files/${state.user}/${p.replace(/^\/+/, "")}`, res.status);
+  if (!res.ok) { toast(res.status + " reading " + p, true); throw new Error(); }
+  return res.text();
+}
+
+async function whoami() {
+  if (!state.user) return toast("pick a user first", true);
+  try {
+    const d = await api("GET", `/whoami/${encodeURIComponent(state.user)}`);
+    $("jsonDlgPre").textContent = JSON.stringify(d, null, 2);
+    $("jsonDlg").showModal();
+    refresh();
+  } catch { }
+}
+
+/* -------------------------------------------------------------- boot & io */
+const dz = $("dropzone");
+const upHint = $("uploadHint");
+dz.onclick = () => $("fileInput").click();
+dz.ondragover = (e) => { e.preventDefault(); dz.classList.add("drag"); };
+dz.ondragleave = () => dz.classList.remove("drag");
+dz.ondrop = (e) => {
+  e.preventDefault(); dz.classList.remove("drag");
+  $("fileInput").files = e.dataTransfer.files;
+  upHint.textContent = `Selected: ${e.dataTransfer.files[0].name} — set a destination (or leave empty) and press Upload.`;
+};
+$("fileInput").onchange = () => {
+  if ($("fileInput").files[0])
+    upHint.textContent = `Selected: ${$("fileInput").files[0].name} — set a destination (or leave empty) and press Upload.`;
+};
+$("uploadBtn").onclick = upload;
+$("mkdirBtn").onclick = mkdir;
+$("moveBtn").onclick = move;
+$("whoamiBtn").onclick = whoami;
+
+(async function boot() {
+  renderUsers();
+  try {
+    const h = await fetch("/healthz");
+    const d = await h.json();
+    const b = $("backendBadge");
+    b.textContent = `backend: ${d.backend} · ok`;
+    b.className = "badge ok";
+    const on = Object.entries(d.caps || {}).filter(([, v]) => v).map(([k]) => k);
+    const off = Object.entries(d.caps || {}).filter(([, v]) => !v).map(([k]) => k);
+    const c = $("capsBadge");
+    c.textContent = "caps: " + (on.join(", ") || "none") +
+      (off.length ? ` (no: ${off.join(", ")})` : "");
+    c.title = "Capabilities reported by the active backend";
+  } catch {
+    $("backendBadge").textContent = "server unreachable";
+    $("backendBadge").className = "badge err";
+  }
+  const q = new URLSearchParams(location.search);
+  const u = q.get("user");
+  if (u) setUser(u);
+  else { $("crumbs").textContent = "Pick a user on the left to browse their files."; }
+})();
+</script>
+</body>
+</html>

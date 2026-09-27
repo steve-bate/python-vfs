@@ -206,6 +206,24 @@ class VFS:
             await self.write(path, b"")
 
     # ---------- directories ----------
+    async def ensure_dir(self, path: str) -> None:
+        """Idempotent "make sure this directory exists", on any backend.
+
+        `mkdir` is the strict form: it raises `Unsupported` where directories
+        cannot exist and `AlreadyExists` where one already does. This is the
+        lenient companion — real directories on disk, a zero-byte ``key + "/"``
+        marker object on an object store. Called twice, or on a directory that
+        already exists implicitly, it is a no-op; a *file* occupying the path
+        raises `NotADirectory`.
+        """
+        key = _check_key(path)
+        if not key:
+            return                       # the root always exists
+        e = await self._backend.stat(self._full(key))
+        if e is not None and not e.is_dir:
+            raise NotADirectory(path)
+        await self._backend.ensure_dir(self._full(key))
+
     async def mkdir(self, path: str, *, parents: bool = False) -> None:
         key = _check_key(path)
         if not key:
@@ -247,7 +265,11 @@ class VFS:
             raise DirectoryNotEmpty(path)
         if e is not None and not e.is_dir:
             raise NotADirectory(path)
-        if self.caps.real_dirs:
+        if e is not None and e.is_dir:
+            # An explicit directory is removable — a real one on disk, or an
+            # object store's ensure_dir() marker (which has no children of its
+            # own, or we would have raised DirectoryNotEmpty above). An
+            # *implied* directory has no separate existence to remove.
             await self._backend.rmtree(self._full(key))
 
     async def rmtree(self, path: str) -> None:

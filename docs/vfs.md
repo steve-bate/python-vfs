@@ -4,10 +4,7 @@
 synchronous facade, pluggable storage backends, and per-user containment that is
 structural rather than advisory. **Zero runtime dependencies** — stdlib only.
 
-It answers: *"how difficult is it to write a minimalist custom library for this,
-filesystem-only but with a pluggable backend like an object store?"* (~1,074
-lines of library code.) See `README.md` for the design rationale; this document
-is the usage guide.
+See `README.md` for the design rationale; this document is the usage guide.
 
 ## 1. Capabilities
 
@@ -34,10 +31,13 @@ is the usage guide.
 
 **Pluggable storage**
 
-- `LocalBackend` — POSIX directories; blocking IO offloaded to worker threads;
-  atomic writes (temp file + `os.replace`); symlink-resistant containment.
+- `FileSystemBackend` (in `vfs.filesystem`; alias `LocalBackend`) — POSIX
+  directories; blocking IO offloaded to worker threads; atomic writes (temp file
+  + `os.replace`); symlink policy per §3.6.
 - `AsyncMemoryObjectStore` — S3-shaped (flat keys, whole-object PUT, no rename,
   no empty directories), in-process so tests are instant.
+- `vfs.s3.S3Backend` (optional `vfs[s3]` extra) — a real S3 backend over boto3
+  (AWS, MinIO, R2).
 - A new backend implements 5 async methods plus `scope()`. `list()` must never
   raise for a missing prefix — it is the existence probe, because object stores
   have no directories to stat.
@@ -61,7 +61,8 @@ conformance suite `tests/test_conformance.py`, which runs against both backends)
 - *read/write*: whole-object `read`/`write` (bytes), `readtext`/`writetext`,
   ranged `read(offset, length)` where supported, `append` (read-modify-write),
   `touch`
-- *directories*: `mkdir(parents=True)`, `removedir`, `rmtree`
+- *directories*: `mkdir(parents=True)` (strict), `ensure_dir` (idempotent, any
+  backend), `removedir`, `rmtree`
 - *move/copy*: `copy`, `copy_tree`, `move`, plus `subdir()` for a deeper rooted
   view with the same guarantees
 - *file objects*: `vfs.open(path, "r" | "w")` context managers (text-oriented,
@@ -76,13 +77,12 @@ conformance suite `tests/test_conformance.py`, which runs against both backends)
 
 ```bash
 uv sync --extra examples --group dev   # in this repo: flask + uvicorn, pytest + mypy
-uv run pytest                          # 148 passed, 2 skipped
+uv run pytest
 ```
 
 Elsewhere: `uv add vfs` or `pip install vfs` — the library itself has no
-dependencies. The Flask/FastAPI examples in §4 need their frameworks installed
-separately (`flask` and `uvicorn` are in the `examples` extra; `fastapi` is
-not a project dependency — `uv pip install fastapi` to run §4.5).
+dependencies. The example apps need their extras: Flask is in the `examples`
+extra; FastAPI is not a project dependency (`uv pip install fastapi` to run §4.5).
 
 ## 3. API reference
 
@@ -106,6 +106,10 @@ It raises `InvalidPath` for a malformed id. With `create=False` the root must
 already exist (`NotFound` otherwise) — meaningful only for backends with real
 directories; the object store ignores it.
 
+To pre-create a directory your app needs to exist (an upload target), use
+`await vfs_obj.ensure_dir("uploads")` rather than `mkdir`: it is idempotent and
+works on every backend (§3.6).
+
 ### 3.2 `VFS` — the async facade (all methods are coroutines)
 
 | Method | Signature | Notes |
@@ -126,7 +130,8 @@ directories; the object store ignores it.
 | `writetext` | `(path, text, encoding="utf-8") -> None` | |
 | `append` | `(path, data: bytes) -> None` | read-modify-write; **not atomic** on any backend |
 | `touch` | `(path) -> None` | |
-| `mkdir` | `(path, *, parents=False) -> None` | `Unsupported` without real dirs |
+| `mkdir` | `(path, *, parents=False) -> None` | strict: `AlreadyExists` / `Unsupported` without real dirs |
+| `ensure_dir` | `(path) -> None` | lenient idempotent "make sure this directory exists" on any backend |
 | `remove` | `(path) -> None` | files only (`IsADirectory` otherwise) |
 | `removedir` | `(path) -> None` | empty dirs only (`DirectoryNotEmpty`) |
 | `rmtree` | `(path) -> None` | refuses to remove the root |
@@ -185,16 +190,26 @@ This is what lets route handlers ignore how the VFS was constructed (§4.4).
 ### 3.6 Backends
 
 ```python
-LocalBackend(root: str, *, symlinks: str = "skip")   # POSIX directory
-AsyncMemoryObjectStore()                             # S3-shaped in-process store
+FileSystemBackend(root, *, symlinks="skip")   # POSIX directory (alias LocalBackend)
+S3Backend(bucket, *, prefix="", endpoint_url=None, ...)   # optional vfs[s3] extra
+AsyncMemoryObjectStore()                      # S3-shaped in-process store
 ```
 
-`LocalBackend.symlinks` selects the policy for links found *inside* the root —
+`FileSystemBackend.symlinks` selects the policy for links found *inside* the root —
 `"skip"` (default: not listed, not addressable) or `"follow"` (an in-root link
 behaves as the file/dir it points at; `delete` unlinks the link, not its target).
 A link resolving outside the root is refused in both modes: containment is not
-configurable. `AsyncMemoryObjectStore` has no links, so it takes no such option
-(and its `scope()` says as much).
+configurable. The object stores have no links, so they take no such option
+(and their `scope()` says as much).
+
+`ensure_dir` is how a directory is created on *any* backend, which is what makes
+a backend swap config-only. `mkdir` stays the strict form — it cannot make an
+empty directory where none can exist; `ensure_dir` writes a zero-byte `key + "/"`
+marker object instead (the S3 convention), real `makedirs` on disk:
+
+```python
+await v.ensure_dir("uploads/2026")     # disk: a directory; object store: a marker
+```
 
 `Backend` is a `runtime_checkable` protocol. To add a backend, implement:
 
@@ -206,6 +221,7 @@ configurable. `AsyncMemoryObjectStore` has no links, so it takes no such option
 | `write(key, data) -> None` | whole-object put; intermediate structure implied |
 | `delete(key) -> None` | `NotFound` for a missing key |
 | `mkdir(key)`, `rmtree(key)`, `rename(src, dst)` | raise `Unsupported` if not native |
+| `ensure_dir(key) -> None` | idempotent; real dir or `key + "/"` marker object; `NotADirectory` if a file is in the way |
 | `scope(prefix, *, create=False) -> Backend` | a view rooted at `prefix`, sharing storage; containment anchored at *that* root |
 
 `Entry` is `key, size, mtime, is_dir=False`; keys are backend-relative, no
@@ -223,7 +239,7 @@ leading slash.
 | `ranged_read` | byte ranges without reading the whole object |
 | `cheap_dir_stat` | directory existence testable without listing |
 
-`LocalBackend` is `True` everywhere; the object store is `True` only for
+`FileSystemBackend` is `True` everywhere; the object stores are `True` only for
 `atomic_write` and `ranged_read`.
 
 ### 3.8 Errors
@@ -245,18 +261,18 @@ All subclass `VFSError`. Core and backends raise the same vocabulary.
 
 ## 4. Usage examples
 
-The examples below are verified against this repo's test suite; each is a
-complete, runnable file. Storage roots persist between runs — point them at a
-fresh directory for a clean slate.
+Storage roots persist between runs — point them at a fresh directory for a clean
+slate. The complete, runnable service implementations live in `examples/`; the
+snippets here isolate the patterns worth copying.
 
 ### 4.1 Getting started (async core on local disk)
 
 ```python
 import asyncio
 
-from vfs import LocalBackend, VFS
+from vfs import FileSystemBackend, VFS
 
-v = VFS(LocalBackend("/tmp/vfs-demo"))
+v = VFS(FileSystemBackend("/tmp/vfs-demo"))
 
 async def main() -> None:
     await v.writetext("greeting.txt", "hello\n")
@@ -319,9 +335,9 @@ planted inside a user's root cannot lead a read outside it
 ```python
 import asyncio
 
-from vfs import LocalBackend, VFS
+from vfs import FileSystemBackend, VFS
 
-v = VFS(LocalBackend("/tmp/vfs-demo"))
+v = VFS(FileSystemBackend("/tmp/vfs-demo"))
 
 async def main() -> None:
     await v.writetext("a/x.txt", "1")
@@ -350,53 +366,33 @@ can be fed straight back into any `VFS` method.
 
 ### 4.4 Flask (sync framework)
 
-The service is written once against the async core; Flask routes call the sync
-facade. Middleware binds the caller's root for the duration of the request.
+The service is written once against the sync facade; middleware binds the
+caller's root for the duration of the request. The full runnable version is
+`examples/flask-app.py`.
 
 ```python
-"""flask_service.py — sync facade, one root per request."""
-import os
-
-from flask import Flask, Response, jsonify, request
-
-from vfs import (AsyncMemoryObjectStore, Backend, InvalidPath, LocalBackend,
-                 NotFound, bind, sync_vfs, unbind, user_vfs)
-
-BACKEND: Backend = (
-    AsyncMemoryObjectStore() if os.environ.get("VFS_BACKEND") == "memory"
-    else LocalBackend(os.environ.get("VFS_ROOT", "/tmp/vfs-store"))
-)
-
-app = Flask(__name__)
-
+from vfs import InvalidPath, NotFound, bind, sync_vfs, unbind, user_vfs
 
 @app.before_request
-def bind_vfs() -> None:
-    """Root this request in the caller's own directory."""
+def bind_vfs() -> None:                      # one root per request
     user = (request.view_args or {}).get("user")
     if user:
-        request.environ["vfs_token"] = bind(user_vfs(BACKEND, user))
-        request.environ["vfs_facade"] = sync_vfs()   # created here, closed below
-
+        v = user_vfs(BACKEND, user)
+        request.environ["vfs_token"] = bind(v)
+        request.environ["vfs_facade"] = SyncVFS(v)   # own event loop
 
 @app.teardown_request
 def unbind_vfs(exc: BaseException | None = None) -> None:
     facade = request.environ.pop("vfs_facade", None)
     if facade is not None:
-        facade.close()               # release the per-request event loop
+        facade.close()
     token = request.environ.pop("vfs_token", None)
     if token is not None:
         unbind(token)
 
-
-@app.get("/files/<user>")
-def list_files(user: str) -> Response:
-    return jsonify(sync_vfs().listdir(""))
-
-
 @app.route("/files/<user>/<path:rel>", methods=["GET", "PUT", "DELETE"])
-def files(user: str, rel: str) -> Response | tuple[Response, int]:
-    fs = sync_vfs()
+def files(user: str, rel: str):
+    fs = sync_vfs()                          # the bound user's filesystem
     try:
         if request.method == "GET":
             return Response(fs.readtext(rel), mimetype="text/plain")
@@ -406,107 +402,44 @@ def files(user: str, rel: str) -> Response | tuple[Response, int]:
         fs.remove(rel)
         return jsonify({"deleted": rel})
     except InvalidPath as e:
-        return jsonify({"error": str(e)}), 400
+        return jsonify({"error": str(e)}), 400      # escapes / control chars
     except NotFound as e:
         return jsonify({"error": str(e)}), 404
 ```
 
-Run and exercise it:
-
-```bash
-uv run flask --app flask_service:app run --port 5001
-
-curl -X PUT localhost:5001/files/alice/notes.txt -d 'hello'   # {"written":"notes.txt"} 201
-curl localhost:5001/files/alice/notes.txt                     # hello
-curl localhost:5001/files/alice                               # ["notes.txt"]
-curl localhost:5001/files/bob                                 # [] — alice's files invisible
-curl localhost:5001/files/bob/notes.txt                       # {"error": "..."} 404
-```
-
-`bind`/`unbind` keep no state between requests: each request gets its own VFS
-and its own `SyncVFS` event loop.
+`bind`/`unbind` keep no state between requests: each request gets its own VFS and
+its own `SyncVFS` event loop. Verified live — `bob` listing `alice`'s area gets
+`[]` and reading her file 404s.
 
 ### 4.5 FastAPI (async framework)
 
-On ASGI there is no facade and no thread hop: routes await the core directly,
-and a dependency roots each request. Requires `uv pip install fastapi` (and
-`httpx` only for the TestClient shown below).
+On ASGI there is no facade and no thread hop: routes await the core directly and
+a dependency roots each request. This is the same shape as §4.4 with the coroutine
+returned to the caller; the framework-specific part is only the binding.
 
 ```python
-"""fastapi_service.py — async routes, one root per user via a dependency."""
-import os
-from typing import Annotated
-
-from fastapi import Depends, FastAPI, Request
-from fastapi.responses import JSONResponse
-
-from vfs import (AsyncMemoryObjectStore, Backend, InvalidPath, LocalBackend,
-                 NotFound, VFS, user_vfs)
-
-BACKEND: Backend = (
-    AsyncMemoryObjectStore() if os.environ.get("VFS_BACKEND") == "memory"
-    else LocalBackend(os.environ.get("VFS_ROOT", "/tmp/vfs-store"))
-)
-
-app = FastAPI()
-
+from vfs import InvalidPath, VFS, user_vfs
 
 def get_vfs(user: str) -> VFS:
-    """One VFS per user, resolved from the path."""
-    return user_vfs(BACKEND, user)
-
+    return user_vfs(BACKEND, user)           # one VFS per user
 
 VFSDep = Annotated[VFS, Depends(get_vfs)]
-
 
 @app.exception_handler(InvalidPath)
 async def _invalid_path(request: Request, exc: InvalidPath) -> JSONResponse:
     return JSONResponse(status_code=400, content={"error": str(exc)})
 
-
-@app.exception_handler(NotFound)
-async def _not_found(request: Request, exc: NotFound) -> JSONResponse:
-    return JSONResponse(status_code=404, content={"error": str(exc)})
-
-
-@app.get("/files/{user}")
-async def list_files(v: VFSDep) -> dict:
-    return {"entries": await v.listdir("")}
-
-
-@app.get("/files/{user}/{path:path}")
-async def read_file(path: str, v: VFSDep) -> dict:
-    return {"path": "/" + path, "content": await v.readtext(path),
-            "size": await v.size(path)}
-
-
 @app.put("/files/{user}/{path:path}", status_code=201)
 async def write_file(path: str, request: Request, v: VFSDep) -> dict:
     body = await request.body()
-    await v.write(path, body)        # bytes in, bytes out — any content type
+    await v.write(path, body)                # bytes in, bytes out
     return {"path": "/" + path, "written": len(body)}
-
-
-@app.delete("/files/{user}/{path:path}")
-async def delete_file(path: str, v: VFSDep) -> dict:
-    await v.remove(path)
-    return {"deleted": "/" + path}
 ```
 
-Run and exercise it:
+Requires `uv pip install fastapi`; it is deliberately not a project dependency.
+Both frameworks drive the identical core, which is why `examples/flask-app.py`
+can pick its storage backend from TOML without changing a single route.
 
-```bash
-uv run uvicorn fastapi_service:app --port 5002
-
-curl -X PUT localhost:5002/files/alice/notes.txt -d 'hello'   # {"path":"/notes.txt","written":5} 201
-curl localhost:5002/files/alice/notes.txt                     # {"path":"/notes.txt","content":"hello","size":5}
-curl localhost:5002/files/bob                                 # {"entries":[]}
-curl localhost:5002/files/bob/notes.txt                       # {"error":"..."} 404
-```
-
-The same service functions work under either framework unchanged: Flask gets
-the sync facade, FastAPI awaits the core, and neither knows which backend is
-behind it (`examples/app.py` proves this by mounting both).
 
 ### 4.6 Pluggable backends and capabilities
 
@@ -515,13 +448,13 @@ One backend per process; the application code never changes when you swap it:
 ```python
 import os
 
-from vfs import (AsyncMemoryObjectStore, Backend, LocalBackend, Unsupported,
-                 VFS)
+from vfs import (AsyncMemoryObjectStore, Backend, FileSystemBackend,
+                 Unsupported, VFS)
 
 def make_backend() -> Backend:
     if os.environ.get("VFS_BACKEND") == "memory":
         return AsyncMemoryObjectStore()      # S3-shaped
-    return LocalBackend("/tmp/vfs-store")    # POSIX disk
+    return FileSystemBackend("/tmp/vfs-store")   # POSIX disk
 
 v = VFS(make_backend())
 print(v.caps.native_rename)   # True on disk, False on the object store
@@ -530,7 +463,13 @@ try:
     await v.mkdir("empty-dir")                # only meaningful on real-dirs backends
 except Unsupported:
     pass   # object stores have no empty directories; keys imply structure
+
+await v.ensure_dir("uploads")                 # works on both: this is the seam
 ```
+
+`ensure_dir` is the portable directory seam — real directory on disk, `uploads/`
+marker object on an object store — so app code that must pre-create an upload
+directory never branches on the backend.
 
 `move()` needs no branching by the caller: it renames where the backend can and
 falls back to `copy_tree` + `rmtree` where it cannot. Branch on `caps` only when

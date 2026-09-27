@@ -1,6 +1,12 @@
 """vfs — minimal multi-tenant virtual filesystem. Async-native core, sync facade."""
+from __future__ import annotations
 
-from .backend import Backend, Capabilities, Entry, LocalBackend, AsyncMemoryObjectStore
+from typing import Any
+
+from .backend import (
+    Backend, Capabilities, Entry, FileSystemBackend, LocalBackend,
+    AsyncMemoryObjectStore,
+)
 from .context import bind, current, open_vfs, sync_vfs, unbind
 from .errors import NoVFSBound as NoVFSBound
 from .core import VFS
@@ -11,12 +17,25 @@ from .errors import (
 from .sync import SyncVFS
 
 __all__ = [
-    "VFS", "SyncVFS", "Backend", "Capabilities", "Entry", "LocalBackend",
-    "AsyncMemoryObjectStore", "VFSError", "NotFound", "NotADirectory",
-    "IsADirectory", "AlreadyExists", "DirectoryNotEmpty", "InvalidPath",
-    "Unsupported", "Conflict", "SyncInEventLoop", "NoVFSBound",
+    "VFS", "SyncVFS", "Backend", "Capabilities", "Entry", "FileSystemBackend",
+    "LocalBackend", "AsyncMemoryObjectStore", "S3Backend", "VFSError",
+    "NotFound", "NotADirectory", "IsADirectory", "AlreadyExists",
+    "DirectoryNotEmpty", "InvalidPath", "Unsupported", "Conflict",
+    "SyncInEventLoop", "NoVFSBound",
     "bind", "unbind", "current", "open_vfs", "sync_vfs", "user_vfs",
 ]
+
+
+def __getattr__(name: str) -> Any:              # module-level __getattr__ (PEP 562)
+    """Lazily expose S3Backend so `import vfs` stays stdlib-only.
+
+    `vfs.S3Backend` triggers the boto3 import; its ImportError carries the
+    install hint from s3.py. Everything else resolves normally.
+    """
+    if name == "S3Backend":
+        from .s3 import S3Backend
+        return S3Backend
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # Per-user root helper: one VFS per user, rooted at their own prefix.
 USER_PREFIX = "users"

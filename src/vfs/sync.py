@@ -111,6 +111,7 @@ class SyncVFS:
     def touch(self, path: str) -> None: self._run(self._async.touch(path))
     def mkdir(self, path: str, *, parents: bool = False) -> None:
         self._run(self._async.mkdir(path, parents=parents))
+    def ensure_dir(self, path: str) -> None: self._run(self._async.ensure_dir(path))
     def remove(self, path: str) -> None: self._run(self._async.remove(path))
     def removedir(self, path: str) -> None: self._run(self._async.removedir(path))
     def rmtree(self, path: str) -> None: self._run(self._async.rmtree(path))
