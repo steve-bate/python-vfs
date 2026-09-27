@@ -1,0 +1,451 @@
+"""The same behaviour tests, run against every backend. This is the conformance suite:
+if a backend passes, the core's semantics hold on it."""
+
+import asyncio
+import unicodedata
+from pathlib import Path
+from typing import Any, AsyncIterator, Coroutine, Iterator, TypeVar
+
+import pytest
+
+from vfs import (AlreadyExists, AsyncMemoryObjectStore, DirectoryNotEmpty, InvalidPath,
+                  IsADirectory, LocalBackend, NotFound, NotADirectory, Unsupported, VFS)
+
+T = TypeVar("T")
+
+BACKENDS = ["memory", "local"]
+
+
+@pytest.fixture(params=BACKENDS)
+def vfs(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[VFS]:
+    if request.param == "memory":
+        yield VFS(AsyncMemoryObjectStore())
+    else:
+        yield VFS(LocalBackend(str(tmp_path / "store")))
+
+
+def run(coro: Coroutine[Any, Any, T]) -> T:
+    return asyncio.run(coro)
+
+
+def arun(agen: AsyncIterator[T]) -> list[T]:
+    """Consume an async iterator into a list, safely from a sync test."""
+    async def collect() -> list[T]:
+        return [x async for x in agen]
+    return asyncio.run(collect())
+
+
+# ---------------------------------------------------------------- paths
+def test_relative_and_absolute_paths_are_equivalent(vfs: VFS) -> None:
+    run(vfs.write("a/b.txt", b"x"))
+    assert run(vfs.readtext("/a/b.txt")) == "x"
+    assert run(vfs.readtext("a//b.txt")) == "x"
+    assert run(vfs.readtext("./a/./b.txt")) == "x"
+
+
+def test_inner_dotdot_is_resolved(vfs: VFS) -> None:
+    run(vfs.mkdir("d", parents=True)) if vfs.caps.real_dirs else None
+    run(vfs.write("a/b.txt", b"x"))
+    assert run(vfs.readtext("a/../a/b.txt")) == "x"
+
+
+@pytest.mark.parametrize("bad", ["../x", "/../x", "..", "a/../../x"])
+def test_escaping_paths_are_rejected(vfs: VFS, bad: str) -> None:
+    with pytest.raises(InvalidPath):
+        run(vfs.read(bad))
+
+
+def test_extra_dotdot_is_absorbed_not_escaped(vfs: VFS) -> None:
+    """'~/x/../../y' has more '..' than depth: it must stay inside, never escape."""
+    run(vfs.write("y", b"inside"))
+    try:
+        assert run(vfs.read("~/x/../../y")) == b"inside"
+    except InvalidPath:
+        pass                      # raising is also acceptable; escaping is not
+    with pytest.raises(InvalidPath):
+        run(vfs.exists("../y"))
+
+
+@pytest.mark.parametrize("bad", ["a\x00b", "a\nb", "a\tb"])
+def test_control_characters_are_rejected(vfs: VFS, bad: str) -> None:
+    with pytest.raises(InvalidPath):
+        run(vfs.write(bad, b"x"))
+
+
+def test_backslash_treated_as_separator(vfs: VFS) -> None:
+    run(vfs.write("a\\b.txt", b"x"))
+    assert run(vfs.readtext("a/b.txt")) == "x"
+
+
+def test_non_str_path_rejected(vfs: VFS) -> None:
+    with pytest.raises(InvalidPath):
+        run(vfs.read(123))   # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------- files
+def test_write_read_roundtrip(vfs: VFS) -> None:
+    run(vfs.write("f.bin", b"\x00\x01\x02"))
+    assert run(vfs.read("f.bin")) == b"\x00\x01\x02"
+    assert run(vfs.read("f.bin", 1, 1)) == b"\x01"
+
+
+def test_writetext_utf8(vfs: VFS) -> None:
+    text = "héllo wörld \U0001F600"
+    run(vfs.writetext("u.txt", text))
+    assert run(vfs.readtext("u.txt")) == text
+    assert run(vfs.size("u.txt")) == len(text.encode())
+
+
+def test_unicode_normalisation_is_not_silently_applied(vfs: VFS) -> None:
+    a, b = "café", unicodedata.normalize("NFD", "café")
+    run(vfs.writetext(a + ".txt", "a"))
+    run(vfs.writetext(b + ".txt", "b"))
+    assert run(vfs.readtext(a + ".txt")) == "a"
+    assert run(vfs.readtext(b + ".txt")) == "b"
+
+
+def test_overwrite_is_idempotent(vfs: VFS) -> None:
+    run(vfs.write("f.txt", b"1"))
+    run(vfs.write("f.txt", b"2"))
+    assert run(vfs.read("f.txt")) == b"2"
+
+
+def test_missing_file_raises_notfound(vfs: VFS) -> None:
+    with pytest.raises(NotFound):
+        run(vfs.read("nope.txt"))
+
+
+def test_read_dir_raises_isadirectory(vfs: VFS) -> None:
+    run(vfs.write("d/f.txt", b"x"))
+    with pytest.raises(IsADirectory):
+        run(vfs.read("d"))
+
+
+def test_write_over_directory_raises(vfs: VFS) -> None:
+    run(vfs.write("d/f.txt", b"x"))
+    with pytest.raises(IsADirectory):
+        run(vfs.write("d", b"x"))
+
+
+def test_remove(vfs: VFS) -> None:
+    run(vfs.write("f.txt", b"x"))
+    run(vfs.remove("f.txt"))
+    with pytest.raises(NotFound):
+        run(vfs.read("f.txt"))
+
+
+def test_remove_missing_raises(vfs: VFS) -> None:
+    with pytest.raises(NotFound):
+        run(vfs.remove("nope.txt"))
+
+
+def test_remove_directory_raises_isadirectory(vfs: VFS) -> None:
+    run(vfs.write("d/f.txt", b"x"))
+    with pytest.raises(IsADirectory):
+        run(vfs.remove("d"))
+
+
+def test_append(vfs: VFS) -> None:
+    run(vfs.write("f.txt", b"a"))
+    run(vfs.append("f.txt", b"b"))
+    assert run(vfs.read("f.txt")) == b"ab"
+
+
+def test_touch_creates_empty(vfs: VFS) -> None:
+    run(vfs.touch("new.txt"))
+    assert run(vfs.size("new.txt")) == 0
+    run(vfs.touch("new.txt"))  # idempotent
+
+
+# ---------------------------------------------------------------- directories
+def test_implicit_directories_from_write(vfs: VFS) -> None:
+    run(vfs.write("deep/nested/f.txt", b"x"))
+    assert run(vfs.isdir("deep")) and run(vfs.isdir("deep/nested"))
+    assert run(vfs.listdir("deep")) == ["nested"]
+
+
+def test_mkdir_requires_parent_unless_parents(vfs: VFS) -> None:
+    if not vfs.caps.real_dirs:
+        with pytest.raises(Unsupported):
+            run(vfs.mkdir("a"))
+        return
+    with pytest.raises(NotFound):
+        run(vfs.mkdir("a/b"))
+    run(vfs.mkdir("a"))
+    run(vfs.mkdir("a/b"))
+    assert run(vfs.isdir("a/b"))
+
+
+def test_mkdir_existing_raises(vfs: VFS) -> None:
+    if not vfs.caps.real_dirs:
+        pytest.skip("no real dirs")
+    run(vfs.mkdir("a"))
+    with pytest.raises(AlreadyExists):
+        run(vfs.mkdir("a"))
+
+
+def test_removedir_only_when_empty(vfs: VFS) -> None:
+    run(vfs.write("d/f.txt", b"x"))
+    with pytest.raises(DirectoryNotEmpty):
+        run(vfs.removedir("d"))
+    run(vfs.remove("d/f.txt"))
+    if vfs.caps.real_dirs:
+        run(vfs.removedir("d"))
+        assert not run(vfs.exists("d"))
+
+
+def test_removedir_on_file_raises_notadirectory(vfs: VFS) -> None:
+    run(vfs.write("f.txt", b"x"))
+    with pytest.raises(NotADirectory):
+        run(vfs.removedir("f.txt"))
+
+
+def test_removedir_on_missing_raises_notfound(vfs: VFS) -> None:
+    with pytest.raises(NotFound):
+        run(vfs.removedir("nope"))
+
+
+def test_rmtree_refuses_root(vfs: VFS) -> None:
+    with pytest.raises(Exception):
+        run(vfs.rmtree(""))
+
+
+def test_rmtree_removes_tree(vfs: VFS) -> None:
+    run(vfs.write("d/a/f.txt", b"x"))
+    run(vfs.write("d/b.txt", b"y"))
+    run(vfs.rmtree("d"))
+    assert not run(vfs.exists("d"))
+    assert run(vfs.listdir("")) == []
+
+
+def test_rmtree_missing_raises(vfs: VFS) -> None:
+    with pytest.raises(NotFound):
+        run(vfs.rmtree("nope"))
+
+
+# ---------------------------------------------------------------- listing
+def test_listdir_sorted_and_flat(vfs: VFS) -> None:
+    for n in ("c.txt", "a.txt", "b.txt"):
+        run(vfs.write(n, b"x"))
+    assert run(vfs.listdir("")) == ["a.txt", "b.txt", "c.txt"]
+
+
+def test_listdir_missing_raises(vfs: VFS) -> None:
+    with pytest.raises(NotFound):
+        run(vfs.listdir("nope"))
+
+
+def test_listdir_on_file_raises(vfs: VFS) -> None:
+    run(vfs.write("f.txt", b"x"))
+    with pytest.raises(NotADirectory):
+        run(vfs.listdir("f.txt"))
+
+
+def test_iterdir_recursive(vfs: VFS) -> None:
+    run(vfs.write("d/a/f.txt", b"x"))
+    run(vfs.write("d/b.txt", b"y"))
+    # always VFS-root-relative, recursive or not
+    assert sorted(arun(vfs.iterdir("d", recursive=True))) == ["/d/a/f.txt", "/d/b.txt"]
+    assert sorted(arun(vfs.iterdir("", recursive=True))) == ["/d/a/f.txt", "/d/b.txt"]
+
+
+def test_iterdir_non_recursive_lists_dirs_and_files(vfs: VFS) -> None:
+    run(vfs.write("d/a/f.txt", b"x"))
+    run(vfs.write("d/b.txt", b"y"))
+    assert arun(vfs.iterdir("d")) == ["/d/a", "/d/b.txt"]
+
+
+def test_iterdir_results_feed_back_in(vfs: VFS) -> None:
+    """Root-relative output must be valid input — that is the whole point."""
+    run(vfs.write("d/f.txt", b"x"))
+    for p in arun(vfs.iterdir("d", recursive=True)):
+        assert run(vfs.isfile(p))
+
+
+def test_walk(vfs: VFS) -> None:
+    run(vfs.write("d/a/f.txt", b"x"))
+    got = {p: (sorted(d), sorted(f)) for p, d, f in arun(vfs.walk("d"))}
+    assert got["/d"] == (["a"], [])
+    assert got["/d/a"] == ([], ["f.txt"])
+
+
+def test_glob(vfs: VFS) -> None:
+    run(vfs.write("a/x.txt", b"1"))
+    run(vfs.write("a/y.md", b"2"))
+    run(vfs.write("b/z.txt", b"3"))
+    assert run(vfs.glob("**/*.txt")) == ["/a/x.txt", "/b/z.txt"]
+
+
+def test_glob_star_does_not_cross_separator(vfs: VFS) -> None:
+    run(vfs.write("x.txt", b"1"))
+    run(vfs.write("a/y.txt", b"2"))
+    assert run(vfs.glob("*.txt")) == ["/x.txt"]
+    assert run(vfs.glob("a/*.txt")) == ["/a/y.txt"]
+
+
+def test_glob_question_mark_and_class(vfs: VFS) -> None:
+    run(vfs.write("a1.txt", b"1"))
+    run(vfs.write("b2.txt", b"2"))
+    run(vfs.write("ab.txt", b"3"))
+    assert run(vfs.glob("?1.txt")) == ["/a1.txt"]
+    assert run(vfs.glob("[ab]*.txt")) == ["/a1.txt", "/ab.txt", "/b2.txt"]
+
+
+# ---------------------------------------------------------------- metadata
+def test_info_shape(vfs: VFS) -> None:
+    run(vfs.write("f.txt", b"abc"))
+    i = run(vfs.info("f.txt"))
+    assert i["type"] == "file" and i["size"] == 3 and i["path"] == "/f.txt"
+    d = run(vfs.info("")) if False else None
+
+
+def test_info_directory_shape(vfs: VFS) -> None:
+    run(vfs.write("d/f.txt", b"abc"))
+    i = run(vfs.info("d"))
+    assert i["type"] == "directory" and i["size"] == 0 and i["path"] == "/d"
+
+
+def test_exists_isfile_isdir_matrix(vfs: VFS) -> None:
+    run(vfs.write("f.txt", b"x"))
+    run(vfs.write("d/g.txt", b"x"))
+    assert (run(vfs.exists("f.txt")), run(vfs.isfile("f.txt")), run(vfs.isdir("f.txt"))) == (True, True, False)
+    assert (run(vfs.exists("d")), run(vfs.isfile("d")), run(vfs.isdir("d"))) == (True, False, True)
+    assert (run(vfs.exists("nope")), run(vfs.isfile("nope")), run(vfs.isdir("nope"))) == (False, False, False)
+
+
+def test_usage_counts_bytes(vfs: VFS) -> None:
+    run(vfs.write("a/f.txt", b"12345"))
+    run(vfs.write("b/g.txt", b"678"))
+    assert run(vfs.usage("")) == 8
+    assert run(vfs.usage("a")) == 5
+
+
+# ---------------------------------------------------------------- move/copy
+def test_copy_file(vfs: VFS) -> None:
+    run(vfs.write("a.txt", b"x"))
+    run(vfs.copy("a.txt", "b.txt"))
+    assert run(vfs.read("b.txt")) == b"x" and run(vfs.read("a.txt")) == b"x"
+
+
+def test_copy_into_directory(vfs: VFS) -> None:
+    run(vfs.write("a.txt", b"x"))
+    run(vfs.write("d/keep.txt", b"k"))
+    run(vfs.copy("a.txt", "d"))
+    assert run(vfs.read("d/a.txt")) == b"x"
+
+
+def test_copy_directory_raises(vfs: VFS) -> None:
+    run(vfs.write("d/f.txt", b"x"))
+    with pytest.raises(IsADirectory):
+        run(vfs.copy("d", "e"))
+
+
+def test_copy_tree(vfs: VFS) -> None:
+    run(vfs.write("src/a/f.txt", b"1"))
+    run(vfs.write("src/b.txt", b"2"))
+    run(vfs.copy_tree("src", "dst"))
+    assert run(vfs.read("dst/a/f.txt")) == b"1"
+    assert run(vfs.read("dst/b.txt")) == b"2"
+    assert run(vfs.exists("src/a/f.txt"))
+
+
+def test_move_file(vfs: VFS) -> None:
+    run(vfs.write("a.txt", b"x"))
+    run(vfs.move("a.txt", "sub/b.txt"))
+    assert run(vfs.read("sub/b.txt")) == b"x"
+    assert not run(vfs.exists("a.txt"))
+
+
+def test_move_directory(vfs: VFS) -> None:
+    run(vfs.write("src/a/f.txt", b"1"))
+    run(vfs.move("src", "dst"))
+    assert run(vfs.read("dst/a/f.txt")) == b"1"
+    assert not run(vfs.exists("src"))
+
+
+def test_move_to_same_path_is_noop(vfs: VFS) -> None:
+    run(vfs.write("a.txt", b"x"))
+    run(vfs.move("a.txt", "a.txt"))
+    assert run(vfs.read("a.txt")) == b"x"
+
+
+def test_move_missing_raises(vfs: VFS) -> None:
+    with pytest.raises(NotFound):
+        run(vfs.move("nope.txt", "x.txt"))
+
+
+# ---------------------------------------------------------------- subdir / rooting
+def test_subdir_isolates(vfs: VFS) -> None:
+    run(vfs.write("alice/secret.txt", b"a"))
+    run(vfs.write("bob/secret.txt", b"b"))
+    alice = run(vfs.subdir("alice"))
+    bob = run(vfs.subdir("bob"))
+    assert run(alice.readtext("secret.txt")) == "a"
+    assert run(bob.readtext("secret.txt")) == "b"
+    assert run(alice.listdir("")) == ["secret.txt"]
+    with pytest.raises(NotFound):
+        run(alice.readtext("bob/secret.txt"))
+
+
+def test_subdir_cannot_escape_up(vfs: VFS) -> None:
+    run(vfs.write("alice/secret.txt", b"a"))
+    alice = run(vfs.subdir("alice"))
+    with pytest.raises(InvalidPath):
+        run(alice.readtext("../bob/secret.txt"))
+
+
+def test_subdir_deep_chain(vfs: VFS) -> None:
+    run(vfs.write("a/b/c/f.txt", b"x"))
+    v = run(vfs.subdir("a"))
+    v = run(v.subdir("b"))
+    v = run(v.subdir("c"))
+    assert run(v.readtext("f.txt")) == "x"
+
+
+def test_subdir_missing_raises(vfs: VFS) -> None:
+    with pytest.raises(NotFound):
+        run(vfs.subdir("nope"))
+
+
+def test_subdir_objects_are_independent(vfs: VFS) -> None:
+    run(vfs.write("a/f.txt", b"x"))
+    v1 = run(vfs.subdir("a"))
+    v2 = run(vfs.subdir("a"))
+    assert v1 is not v2
+    run(v1.write("g.txt", b"y"))
+    assert run(v2.exists("g.txt"))       # same storage...
+    assert v1.caps is v2.caps            # ...but no shared mutable state of their own
+
+
+def test_instances_do_not_interfere(vfs: VFS) -> None:
+    """The fsspec failure mode, asserted against: separate roots stay separate."""
+    a = run(vfs.subdir("a")) if False else None
+    run(vfs.write("u1/x.txt", b"1"))
+    run(vfs.write("u2/x.txt", b"2"))
+    u1, u2 = run(vfs.subdir("u1")), run(vfs.subdir("u2"))
+    run(u1.write("y.txt", b"only-u1"))
+    assert not run(u2.exists("y.txt"))
+
+
+def test_user_vfs_helper_rejects_bad_ids() -> None:
+    import vfs
+    b = AsyncMemoryObjectStore()
+    for bad in ("", "..", "../x", "a/b", "a\\b"):
+        with pytest.raises(InvalidPath):
+            vfs.user_vfs(b, bad)
+    assert run(vfs.user_vfs(b, "alice").listdir("")) == []
+
+
+# ---------------------------------------------------------------- capabilities
+def test_capabilities_are_truthful_for_backend(vfs: VFS) -> None:
+    if isinstance(vfs._backend, AsyncMemoryObjectStore):
+        assert vfs.caps.real_dirs is False and vfs.caps.native_rename is False
+    else:
+        assert vfs.caps.real_dirs is True and vfs.caps.native_rename is True and vfs.caps.atomic_write
+
+
+def test_object_store_has_no_rename(vfs: VFS) -> None:
+    if vfs.caps.native_rename:
+        pytest.skip("backend has rename")
+    with pytest.raises(Unsupported):
+        run(vfs._backend.rename("a", "b"))

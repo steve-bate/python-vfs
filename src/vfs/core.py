@@ -1,0 +1,423 @@
+"""core.py — async-native VFS core: path handling, semantics, one implementation.
+
+Design rules, each one earning its place:
+  * Async-native: object stores get real concurrency; the ASGI path pays no
+    thread hop. The sync facade (sync.py) drives this same code, so semantics
+    exist exactly once.
+  * The VFS owns its root and never exposes a system path, a file descriptor,
+    or a backend key. Callers must go through this interface.
+  * No module-level mutable state: no instance cache, no shared transaction
+    flag, no global current-filesystem. Two VFS objects cannot affect each other.
+  * Every path is normalised and containment-checked before a backend sees it.
+    Backends check again (backend.py) — defence in depth.
+  * Directory semantics that differ per backend (real dirs vs implied) are
+    resolved here, so callers never branch on backend kind.
+"""
+from __future__ import annotations
+
+import posixpath
+import re
+from dataclasses import dataclass
+from typing import AsyncIterator
+
+from .backend import Backend, Entry
+from .errors import (AlreadyExists, DirectoryNotEmpty, InvalidPath, IsADirectory,
+                     NotADirectory, NotFound, SyncInEventLoop, Unsupported, VFSError)
+
+_INVALID = re.compile(r"[\x00-\x1f]")
+
+
+class VFS:
+    """A filesystem rooted at a backend key prefix. One instance per request/user."""
+
+    def __init__(self, backend: Backend, root: str = "") -> None:
+        # The backend is SCOPED to the root, not merely prefixed: containment is
+        # enforced against this VFS's own root, so a rooted view cannot reach a
+        # sibling even through a symlink (cf. fs.OSFS.opendir / fsspec DirFileSystem).
+        self._backend = backend.scope(root) if root else backend
+        self._root = ""
+        self.caps = backend.caps
+
+    # ---------- path handling ----------
+    def _full(self, key: str) -> str:
+        if not key:
+            return self._root
+        return f"{self._root}/{key}" if self._root else key
+
+    def _rel(self, full: str) -> str:
+        if not self._root:
+            return full
+        return full[len(self._root) + 1:] if full.startswith(self._root + "/") else ""
+
+    async def _children(self, full: str) -> list[Entry]:
+        """Direct children of a full key, whatever the backend's dir semantics."""
+        out: dict[str, Entry] = {}
+        async for e in self._backend.list(full):
+            rel = e.key[len(full) + 1:] if full and e.key.startswith(full + "/") else e.key
+            if rel and "/" not in rel:
+                out[rel] = e
+        return sorted(out.values(), key=lambda e: e.key)
+
+    async def _children_of(self, key: str) -> list[Entry]:
+        return await self._children(self._full(key))
+
+    # ---------- metadata ----------
+    async def exists(self, path: str) -> bool:
+        return await self._backend.stat(self._full(_check_key(path))) is not None
+
+    async def isfile(self, path: str) -> bool:
+        e = await self._backend.stat(self._full(_check_key(path)))
+        return e is not None and not e.is_dir
+
+    async def isdir(self, path: str) -> bool:
+        key = _check_key(path)
+        if not key:
+            return True
+        e = await self._backend.stat(self._full(key))
+        if e is not None and e.is_dir:
+            return True
+        return bool(await self._children_of(key))   # implied dirs (object stores)
+
+    async def info(self, path: str) -> dict:
+        key = _check_key(path)
+        e = await self._backend.stat(self._full(key))
+        if e is None:
+            if key and await self._children_of(key):
+                return {"name": posixpath.basename(key), "path": "/" + key,
+                        "type": "directory", "size": 0, "mtime": None}
+            raise NotFound(path)
+        return {"name": posixpath.basename(key) if key else "/", "path": "/" + key,
+                "type": "directory" if e.is_dir else "file",
+                "size": 0 if e.is_dir else e.size, "mtime": e.mtime}
+
+    async def size(self, path: str) -> int:
+        info = await self.info(path)
+        size = info["size"]
+        if not isinstance(size, int):
+            raise VFSError(f"backend returned non-integer size for {path!r}")
+        return size
+
+    async def usage(self, path: str = "") -> int:
+        """Bytes under a path — the basis for a per-user quota."""
+        total = 0
+        async for e in self._backend.list(self._full(_check_key(path)), recursive=True):
+            if not e.is_dir:
+                total += e.size
+        return total
+
+    # ---------- listing ----------
+    async def listdir(self, path: str = "") -> list[str]:
+        key = _check_key(path)
+        if key:
+            e = await self._backend.stat(self._full(key))
+            if e is not None and not e.is_dir:
+                raise NotADirectory(path)
+            children = await self._children_of(key)
+            if e is None and not children:
+                raise NotFound(path)
+        else:
+            children = await self._children_of("")
+        return [posixpath.basename(c.key) for c in children]
+
+    async def iterdir(self, path: str = "", *, recursive: bool = False) -> AsyncIterator[str]:
+        """Paths contained in `path`, always expressed relative to the VFS root.
+
+        Non-recursive yields files AND directories (like listdir); recursive
+        yields files only (like walk). Both forms are root-relative, so
+        iterdir(path) results can be fed straight back into other methods.
+        """
+        found: list[str] = []
+        async for e in self._backend.list(self._full(_check_key(path)), recursive=recursive):
+            rel = self._rel(e.key)
+            if rel and not (recursive and e.is_dir):
+                found.append("/" + rel)
+        for p in sorted(found):        # deterministic: backend order is arbitrary
+            yield p
+
+    async def walk(self, path: str = "") -> AsyncIterator[tuple[str, list[str], list[str]]]:
+        base = _check_key(path)
+
+        async def rec(key: str) -> AsyncIterator[tuple[str, list[str], list[str]]]:
+            dirs: list[str] = []
+            files: list[str] = []
+            for e in await self._children_of(key):
+                (dirs if e.is_dir else files).append(posixpath.basename(e.key))
+            yield "/" + key, dirs, files
+            for d in dirs:
+                async for item in rec(f"{key}/{d}" if key else d):
+                    yield item
+        async for item in rec(base):
+            yield item
+
+    async def glob(self, pattern: str) -> list[str]:
+        """Shell-style glob. '*' does not cross '/'; '**' spans any depth."""
+        pat = _check_key(pattern).split("/")
+        out: list[str] = []
+        async for p in self.iterdir(recursive=True):
+            if _glob_match(p.lstrip("/").split("/"), pat):
+                out.append(p)
+        return sorted(out)
+
+    # ---------- reading ----------
+    async def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
+        full = self._full(_check_key(path))
+        e = await self._backend.stat(full)
+        if e is None:
+            raise NotFound(path)
+        if e.is_dir:
+            raise IsADirectory(path)
+        if not self.caps.ranged_read:
+            length = None          # backend must fetch the whole object anyway
+        return await self._backend.read(full, offset, length)
+
+    async def readtext(self, path: str, encoding: str = "utf-8", errors: str = "strict") -> str:
+        return (await self.read(path)).decode(encoding, errors)
+
+    def open(self, path: str, mode: str = "r") -> "AFile":
+        return AFile(self, _check_key(path), mode)
+
+    # ---------- writing ----------
+    async def write(self, path: str, data: bytes) -> None:
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise TypeError("write() takes bytes")
+        key = _check_key(path)
+        if not key:
+            raise InvalidPath("cannot write the root")
+        e = await self._backend.stat(self._full(key))
+        if e is not None and e.is_dir:
+            raise IsADirectory(path)
+        if e is None and await self._children_of(key):
+            raise IsADirectory(path)
+        await self._backend.write(self._full(key), bytes(data))
+
+    async def writetext(self, path: str, text: str, encoding: str = "utf-8") -> None:
+        await self.write(path, text.encode(encoding))
+
+    async def append(self, path: str, data: bytes) -> None:
+        """Read-modify-write; honest about being non-atomic on any backend."""
+        try:
+            existing = await self.read(path)
+        except NotFound:
+            existing = b""
+        await self.write(path, existing + data)
+
+    async def touch(self, path: str) -> None:
+        if not await self.exists(path):
+            await self.write(path, b"")
+
+    # ---------- directories ----------
+    async def mkdir(self, path: str, *, parents: bool = False) -> None:
+        key = _check_key(path)
+        if not key:
+            raise AlreadyExists("/")
+        if not self.caps.real_dirs:
+            raise Unsupported("backend has no real directories (keys imply structure)")
+        if parents:
+            parts = key.split("/")
+            for i in range(1, len(parts) + 1):
+                await self._backend.mkdir(self._full("/".join(parts[:i])))
+            return
+        if await self.exists(key):
+            raise AlreadyExists(path)
+        parent = posixpath.dirname(key)
+        if parent and not await self.isdir(parent):
+            raise NotFound(f"parent does not exist: {parent!r}")
+        await self._backend.mkdir(self._full(key))
+
+    async def remove(self, path: str) -> None:
+        key = _check_key(path)
+        e = await self._backend.stat(self._full(key))
+        if e is not None and e.is_dir:
+            raise IsADirectory(path)
+        if e is None and await self._children_of(key):
+            raise IsADirectory(path)
+        if e is None:
+            raise NotFound(path)
+        await self._backend.delete(self._full(key))
+
+    async def removedir(self, path: str) -> None:
+        key = _check_key(path)
+        if not key:
+            raise VFSError("cannot remove the root")
+        e = await self._backend.stat(self._full(key))
+        children = await self._children_of(key)
+        if e is None and not children:
+            raise NotFound(path)
+        if children:
+            raise DirectoryNotEmpty(path)
+        if e is not None and not e.is_dir:
+            raise NotADirectory(path)
+        if self.caps.real_dirs:
+            await self._backend.rmtree(self._full(key))
+
+    async def rmtree(self, path: str) -> None:
+        key = _check_key(path)
+        if not key:
+            raise VFSError("refusing to remove the root")
+        if not await self.isdir(key):
+            raise NotFound(path)
+        await self._backend.rmtree(self._full(key))
+
+    # ---------- moving ----------
+    async def copy(self, src: str, dst: str) -> None:
+        src_key, dst_key = _check_key(src), _check_key(dst)
+        src_stat = await self._backend.stat(self._full(src_key))
+        if src_stat is not None and src_stat.is_dir:
+            raise IsADirectory(src)
+        if src_stat is None and await self._children_of(src_key):
+            raise IsADirectory(src)
+        data = await self.read(src_key)
+        dst_stat = await self._backend.stat(self._full(dst_key))
+        if (dst_stat is not None and dst_stat.is_dir) or \
+                (dst_stat is None and await self._children_of(dst_key)):
+            dst_key = f"{dst_key}/{posixpath.basename(src_key)}"
+        await self.write(dst_key, data)
+
+    async def copy_tree(self, src: str, dst: str) -> None:
+        """Recursive copy — works on backends with no native rename (object stores)."""
+        src_key = _check_key(src)
+        if await self.isfile(src_key):
+            await self.copy(src_key, dst)
+            return
+        prefix = "/" + src_key if src_key else ""
+        async for p in self.iterdir(src_key, recursive=True):
+            rel = p[len(prefix) + 1:] if prefix else p.lstrip("/")
+            await self.copy(p, f"{dst}/{rel}")
+
+    async def move(self, src: str, dst: str) -> None:
+        """Native rename when the backend has it, else copy+delete."""
+        src_key, dst_key = _check_key(src), _check_key(dst)
+        if src_key == dst_key:
+            return
+        if not self.caps.native_rename:
+            if await self.isdir(src_key):
+                await self.copy_tree(src_key, dst_key)
+                await self.rmtree(src_key)
+            else:
+                await self.copy(src_key, dst_key)
+                await self.remove(src_key)
+            return
+        await self._backend.rename(self._full(src_key), self._full(dst_key))
+
+    async def subdir(self, path: str) -> "VFS":
+        """A separate VFS rooted deeper — scoped the same way as construction."""
+        key = _check_key(path)
+        if key and not await self.isdir(key):
+            raise NotFound(path)
+        child = object.__new__(VFS)
+        child._backend = self._backend.scope(key)
+        child._root = ""
+        child.caps = self.caps
+        return child
+
+    async def close(self) -> None:
+        """No-op by design: the backend may be shared (one object-store client per
+        process). There is deliberately no closed state to get stuck in."""
+
+
+class AFile:
+    """Async text file adapter: `async with vfs.open(p) as f: await f.read()`."""
+
+    def __init__(self, vfs: "VFS", key: str, mode: str = "r") -> None:
+        if mode not in ("r", "w", "rb", "wb"):
+            raise Unsupported(f"mode {mode!r} not supported")
+        self._vfs, self._key, self._mode = vfs, key, mode
+        self._buf: list[str] = []
+        self._data: str | None = None
+        self._pos = 0
+
+    async def __aenter__(self) -> "AFile":
+        if self._mode in ("r", "rb"):
+            raw = await self._vfs.read(self._key)
+            self._data = raw.decode() if self._mode == "rb" else raw.decode()
+        return self
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+        await self.close()
+
+    async def read(self, size: int | None = None) -> str:
+        if self._data is None:
+            raise VFSError("not opened for reading")
+        if size is None:
+            out, self._pos = self._data[self._pos:], len(self._data)
+            return out
+        out = self._data[self._pos:self._pos + size]
+        self._pos += len(out)
+        return out
+
+    async def readline(self) -> str:
+        if self._data is None:
+            raise VFSError("not opened for reading")
+        nl = self._data.find("\n", self._pos)
+        if nl < 0:
+            return await self.read()
+        out = self._data[self._pos:nl + 1]
+        self._pos = nl + 1
+        return out
+
+    async def write(self, s: str) -> int:
+        if self._mode not in ("w", "wb"):
+            raise VFSError("not opened for writing")
+        self._buf.append(s)
+        return len(s)
+
+    async def close(self) -> None:
+        if self._mode in ("w", "wb"):
+            await self._vfs.writetext(self._key, "".join(self._buf))
+        self._buf = []
+
+
+def _check_key(path: str) -> str:
+    """Public path -> backend key. Rejects anything that could escape the root.
+
+    Pure function, no state: this is the single containment choke point in the core.
+    """
+    if not isinstance(path, str):
+        raise InvalidPath(f"path must be str, got {type(path).__name__}")
+    if _INVALID.search(path):
+        raise InvalidPath(f"control characters in path: {path!r}")
+    parts: list[str] = []
+    for part in path.replace("\\", "/").split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not parts:
+                raise InvalidPath(f"path escapes root: {path!r}")
+            parts.pop()
+        else:
+            parts.append(part)
+    return "/".join(parts)
+
+
+def _glob_match(parts: list[str], pat: list[str]) -> bool:
+    """Segment-wise glob: '*' and '?' stop at '/', '**' spans any depth."""
+    if not pat:
+        return not parts
+    head, rest = pat[0], pat[1:]
+    if head == "**":
+        if not rest:
+            return True
+        return any(_glob_match(parts[i:], rest) for i in range(len(parts) + 1))
+    if not parts:
+        return False
+    if not _seg_match(parts[0], head):
+        return False
+    return _glob_match(parts[1:], rest)
+
+
+def _seg_match(segment: str, pattern: str) -> bool:
+    """One path segment: fnmatch semantics (*, ?, [seq]) with no '/' crossing,
+    because the caller has already split on '/'."""
+    import fnmatch
+    import re
+    return re.match(fnmatch.translate(pattern), segment) is not None
+
+
+@dataclass(frozen=True)
+class Caps:
+    """Backend capabilities, surfaced so callers can adapt instead of guess."""
+    real_dirs: bool
+    atomic_write: bool
+    native_rename: bool
+    ranged_read: bool
+    cheap_dir_stat: bool

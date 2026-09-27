@@ -1,0 +1,39 @@
+"""errors.py — the exception vocabulary, shared by the core and all backends.
+
+Backends raise these directly, so the core needs no translation layer and
+`except vfs.NotFound` works whatever the storage behind it.
+"""
+from __future__ import annotations
+
+
+class VFSError(Exception):
+    """Base for everything this package raises."""
+
+
+class NotFound(VFSError): ...
+class NotADirectory(VFSError): ...
+class IsADirectory(VFSError): ...
+class AlreadyExists(VFSError): ...
+class DirectoryNotEmpty(VFSError): ...
+class InvalidPath(VFSError): ...
+class Unsupported(VFSError):
+    """Backend cannot do this natively (no rename, no empty directories, ...)."""
+
+
+class Conflict(VFSError):
+    """Lost a concurrent race between check and act."""
+
+
+class SyncInEventLoop(VFSError):
+    """The sync API was called from inside a running event loop."""
+
+
+class NoVFSBound(VFSError):
+    """No filesystem is bound to this request; add the middleware."""
+
+
+__all__ = [
+    "VFSError", "NotFound", "NotADirectory", "IsADirectory", "AlreadyExists",
+    "DirectoryNotEmpty", "InvalidPath", "Unsupported", "Conflict",
+    "SyncInEventLoop", "NoVFSBound",
+]

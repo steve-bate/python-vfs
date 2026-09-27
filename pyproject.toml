@@ -1,0 +1,52 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vfs"
+version = "0.1.0"
+description = "Minimal multi-tenant virtual filesystem: async-native core, sync facade, pluggable backends"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Steve Bate" }]
+keywords = ["vfs", "filesystem", "multi-tenant", "async", "object-store", "flask", "asgi"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: System :: Filesystems",
+    "Typing :: Typed",
+]
+dependencies = []          # library is stdlib-only by design
+
+[project.optional-dependencies]
+# The example app is the only thing needing a web framework.
+examples = ["flask>=3.0", "uvicorn>=0.30"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "mypy>=1.11",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vfs"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = ["error::RuntimeWarning"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["src", "examples", "tests"]
+strict = true
+warn_unused_ignores = true
+disallow_any_generics = false
+show_error_codes = true
+exclude = ["\\.venv"]
