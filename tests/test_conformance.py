@@ -10,7 +10,7 @@ import pytest
 
 from vfs import (AlreadyExists, AsyncMemoryObjectStore, CompositeBackend,
                   DirectoryNotEmpty, InvalidPath, IsADirectory, FileSystemBackend,
-                  NotADirectory, NotFound, Unsupported, VFS)
+                  NotADirectory, NotFound, Stream, Unsupported, VFSError, VFS)
 
 T = TypeVar("T")
 
@@ -615,3 +615,142 @@ def test_object_store_has_no_rename(vfs: VFS) -> None:
         pytest.skip("backend has rename")
     with pytest.raises(Unsupported):
         run(vfs._backend.rename("a", "b"))
+
+
+# ---------------------------------------------------------------- open / stream
+def test_open_read_stream_roundtrip(vfs: VFS) -> None:
+    run(vfs.write("s/big.bin", b"0123456789"))
+    async def go() -> None:
+        async with vfs.open("s/big.bin", "rb") as f:
+            assert await f.read() == b"0123456789"
+    run(go())
+
+
+def test_open_stream_is_seekable(vfs: VFS) -> None:
+    run(vfs.write("s/f.bin", bytes(range(256))))
+    async def go() -> None:
+        async with vfs.open("s/f.bin", "rb") as f:
+            await f.seek(100)
+            assert await f.tell() == 100
+            assert await f.read(4) == bytes([100, 101, 102, 103])
+            await f.seek(-4, 2)
+            assert await f.read() == bytes([252, 253, 254, 255])
+            await f.seek(0)
+            assert await f.read(2) == b"\x00\x01"
+    run(go())
+
+
+def test_open_read_text_helper(vfs: VFS) -> None:
+    run(vfs.write("s/t.txt", "héllo wörld".encode()))
+    async def go() -> str:
+        async with vfs.open("s/t.txt", "rb") as f:
+            return await f.read_text()
+    assert run(go()) == "héllo wörld"
+
+
+def test_open_write_stream_persists_on_close(vfs: VFS) -> None:
+    async def go() -> None:
+        async with vfs.open("s/out.bin", "wb") as f:
+            assert await f.write(b"hello ") == 6
+            assert await f.write(b"streamed world") == 14
+        # the staged bytes are stored exactly once, whole-object, on close
+        assert await vfs.read("s/out.bin") == b"hello streamed world"
+        assert await vfs.size("s/out.bin") == 20
+    run(go())
+
+
+def test_open_write_text_helper(vfs: VFS) -> None:
+    async def go() -> None:
+        async with vfs.open("s/t2.txt", "wb") as f:
+            await f.write_text("héllo wörld")
+    run(go())
+    assert run(vfs.readtext("s/t2.txt")) == "héllo wörld"
+
+
+def test_open_exception_discards_staged_bytes(vfs: VFS) -> None:
+    """An exception unwinding through the block must not store the staged bytes."""
+    async def go() -> None:
+        with pytest.raises(RuntimeError):
+            async with vfs.open("s/never.bin", "wb") as f:
+                await f.write(b"do not persist")
+                raise RuntimeError("boom")
+    run(go())
+    assert not run(vfs.exists("s/never.bin"))
+
+
+def test_open_read_missing_raises_notfound(vfs: VFS) -> None:
+    async def go() -> None:
+        with pytest.raises(NotFound):
+            async with vfs.open("s/nope.bin", "rb") as f:
+                await f.read()
+    run(go())
+    assert not run(vfs.exists("s/nope.bin"))   # nothing was created either
+
+
+def test_open_directory_raises_isadirectory(vfs: VFS) -> None:
+    run(vfs.ensure_dir("s/dir"))
+    async def go() -> None:
+        with pytest.raises(IsADirectory):
+            async with vfs.open("s/dir", "rb") as f:
+                await f.read()
+    run(go())
+
+
+def test_open_mode_enforcement(vfs: VFS) -> None:
+    run(vfs.write("s/m.txt", b"x"))
+    async def go() -> None:
+        async with vfs.open("s/m.txt", "rb") as f:
+            with pytest.raises(VFSError):
+                await f.write(b"no")
+        async with vfs.open("s/m.txt", "wb") as f:
+            with pytest.raises(VFSError):
+                await f.read()
+    run(go())
+
+
+def test_open_rejects_other_modes(vfs: VFS) -> None:
+    for bad in ("r+", "w+", "a", "x", "ab", "br", "rw"):
+        with pytest.raises(Unsupported):
+            vfs.open("s/f.bin", bad)
+
+
+def test_open_stream_chunked_read_matches_whole(vfs: VFS) -> None:
+    """Reading in chunks through the stream equals one whole-object read."""
+    payload = bytes((i * 7 + 13) % 256 for i in range(3 * 1024 * 1024 + 17))
+    run(vfs.write("s/chunks.bin", payload))
+    async def go() -> None:
+        async with vfs.open("s/chunks.bin", "rb") as f:
+            got = bytearray()
+            while True:
+                chunk = await f.read(1 << 20)
+                if not chunk:
+                    break
+                got.extend(chunk)
+        assert bytes(got) == payload
+    run(go())
+
+
+def test_open_spills_large_writes_to_disk(vfs: VFS) -> None:
+    """More than the spool threshold (8 MiB) must still roundtrip byte-exact."""
+    payload = (b"abcdefghijklmnopqrstuvwxyz0123456789" * 300000)[:9 * 1024 * 1024]
+    async def go() -> None:
+        async with vfs.open("s/huge.bin", "wb") as f:
+            for i in range(0, len(payload), 1 << 20):
+                await f.write(payload[i:i + (1 << 20)])
+    run(go())
+    assert run(_read_all(vfs, "s/huge.bin")) == payload
+
+
+async def _read_all(vfs: VFS, path: str) -> bytes:
+    return await vfs.read(path)
+
+
+def test_open_writes_only_on_explicit_close(vfs: VFS) -> None:
+    """close() outside a with-block persists too (aclose is the close)."""
+    async def go() -> None:
+        f = vfs.open("s/manual.bin", "wb")
+        stream = await f.__aenter__()
+        await stream.write(b"manual close")
+        await stream.aclose()
+    run(go())
+    assert run(vfs.read("s/manual.bin")) == b"manual close"

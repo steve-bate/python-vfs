@@ -67,7 +67,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, cast, Iterator
 
 from vfs import (
     AsyncMemoryObjectStore, Backend, CompositeBackend, FileSystemBackend,
@@ -229,7 +229,7 @@ def svc_usage(fs: SyncVFS, quota: int | None = None) -> dict[str, Any]:
 
 
 # -------------------------------------------------------------------- Flask
-from flask import Flask, Response, jsonify, request
+from flask import Flask, Response, jsonify, request, stream_with_context
 
 flask_app = Flask(__name__)
 
@@ -270,10 +270,18 @@ def _bind_vfs() -> None:
 
 @flask_app.teardown_request
 def _unbind_vfs(exc: BaseException | None = None) -> None:
-    facade = request.environ.get("vfs_facade")
+    """Unbind the caller's filesystem exactly once per request.
+
+    `teardown_request` runs on EVERY request-context pop. For a streamed
+    response (`stream_with_context`) that is twice: once when the view
+    returns, once when the body generator finishes. `.pop()` (not `.get()`)
+    makes this idempotent — a ContextVar token may be reset only once, so
+    the second pass must find nothing to do.
+    """
+    facade = request.environ.pop("vfs_facade", None)
     if facade is not None:
         facade.close()              # release the per-request event loop
-    token = request.environ.get("vfs_token")
+    token = request.environ.pop("vfs_token", None)
     if token is not None:
         unbind(token)
 
@@ -353,7 +361,12 @@ def demo_browse(user: str) -> Response | tuple[Response, int]:
 
 @flask_app.route("/demo/upload/<user>", methods=["POST"])
 def demo_upload(user: str) -> Response | tuple[Response, int]:
-    """Multipart upload from the home page form: writes the file's bytes."""
+    """Multipart upload from the home page form, streamed to storage.
+
+    The request body is spooled through the sync `open()` in chunks, so the
+    whole file is never buffered in process memory: it lands in a temp spool
+    and is stored with one whole-object write when the stream closes.
+    """
     fs = sync_vfs()
     f = request.files.get("file")
     if f is None or not f.filename:
@@ -363,7 +376,13 @@ def demo_upload(user: str) -> Response | tuple[Response, int]:
     dest = (request.form.get("path") or "").strip().strip("/")
     rel = f"{dest}/{f.filename}" if dest else f.filename
     try:
-        fs.write(rel, f.stream.read())
+        with fs.open(rel, "wb") as out:
+            f.stream.seek(0)
+            while True:
+                chunk = f.stream.read(1 << 20)     # 1 MiB at a time
+                if not chunk:
+                    break
+                out.write(chunk)
         info = fs.info(rel)
         return jsonify({"path": info["path"], "size": info["size"]}), 201
     except InvalidPath as e:
@@ -436,17 +455,32 @@ def demo_move(user: str) -> Response | tuple[Response, int]:
 
 @flask_app.get("/demo/raw/<user>/<path:rel>")
 def demo_raw(user: str, rel: str) -> Response | tuple[Response, int]:
-    """Byte-exact read for downloads (raw bytes, not readtext)."""
+    """Byte-exact download, streamed from storage to the client.
+
+    The response body is a generator reading 1 MiB chunks through the sync
+    `open()`, so neither the storage fetch nor the HTTP response buffers the
+    whole file in memory. `stream_with_context` keeps the request's bound VFS
+    alive for the life of the generator.
+    """
     fs = sync_vfs()
     try:
-        data = fs.read(rel)
         info = fs.info(rel)
-        mime = "application/octet-stream"
         if info["type"] == "directory":
             return jsonify({"error": "is a directory"}), 400
+        mime = "application/octet-stream"
         if rel.endswith((".txt", ".md", ".py", ".toml", ".json", ".log")):
             mime = "text/plain"
-        return Response(data, mimetype=mime)
+
+        def generate() -> Iterator[bytes]:
+            with fs.open(rel, "rb") as f:
+                while True:
+                    chunk = f.read(1 << 20)
+                    if not chunk:
+                        break
+                    yield chunk
+
+        return Response(stream_with_context(generate()), mimetype=mime,
+                        headers={"Content-Length": str(info["size"])})
     except InvalidPath as e:
         return jsonify({"error": str(e)}), 400
     except NotFound as e:
@@ -474,11 +508,21 @@ def _demo() -> str:
         b_read = svc_read(b, "notes.txt")
         listing = svc_list(a)
         usage = svc_usage(a, quota=1024)
+        # Streaming roundtrip through the sync open(): staged bytes in, then
+        # seek + partial read back — exercises the spool on the demo backend.
+        with a.open("stream.bin", "wb") as out:
+            out.write(b"stream-" * 1000)
+            out.write(b"end")
+        with a.open("stream.bin", "rb") as src:
+            src.seek(6)
+            streamed = src.read(5)
+        a.remove("stream.bin")
 
     return json.dumps({"backend": type(BACKEND).__name__,
                        "alice": {"read": a_read["content"],
                                  "list": listing["entries"],
-                                 "usage": usage}})
+                                 "usage": usage},
+                       "stream_seek_read": streamed.decode()})
 
 
 if __name__ == "__main__":

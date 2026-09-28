@@ -55,8 +55,8 @@ library does, and it is testable in full.
 6. **Capabilities, not assumptions.** `caps` says whether the backend has real
    directories, atomic writes, rename, ranged reads. Callers adapt instead of
    guessing; `move()` becomes rename on disk and copy+delete on an object store.
-7. **Honest errors.** One exception vocabulary, raised by core *and* backends, so
-   `except vfs.NotFound` works regardless of storage. No raw `OSError` leaking.
+7. **Uniform errors.** One exception vocabulary, raised by core *and* backends,
+   so `except vfs.NotFound` works regardless of storage. No raw `OSError` leaks.
 8. **A portable directory seam.** `mkdir` is strict (impossible where empty
    directories cannot exist); `ensure_dir` is the idempotent companion that works
    on every backend — `makedirs` on disk, a zero-byte `key + "/"` marker object
@@ -166,7 +166,7 @@ optional `[mount.NAME]` sections, each naming its backend with a `type` key
 `Backend` implementation over boto3 (any S3 endpoint: AWS, MinIO, R2) — install
 with the `vfs[s3]` extra.
 
-## Honest limits
+## Known Limitations
 
 - **Not a sandbox for hostile in-process code.** Python cannot stop someone
   calling `os.open()` on a path they guessed. This library enforces containment
@@ -180,6 +180,12 @@ with the `vfs[s3]` extra.
   on write is yours to add (about 5 lines).
 - **No per-user locking.** `usage()`-then-`write()` is racy under concurrency;
   add a lock if you enforce quotas.
-- **`append()` is read-modify-write** on every backend — honest, not atomic.
-- **Text file objects buffer whole files.** Fine for notes and config; not for
-  multi-GB streaming, which should use `read(offset, length)` ranges.
+- **`append()` is read-modify-write** on every backend — not atomic.
+- **Streaming stages through a temp spool.** `vfs.open(path, "rb"/"wb")` gives
+  binary, seekable file objects whose bytes stage in a
+  `tempfile.SpooledTemporaryFile` (in memory up to 8 MiB, then spilled to the
+  OS temp dir) and transfer with one whole-object `write()` on close. Reads are
+  ranged and writes never buffer the whole file in RAM, but a truly
+  incrementally-consumed upload/download (bytes flowing end-to-end without a
+  full local stage) is not provided; use `read(offset, length)` ranges when
+  even the spool is too much.

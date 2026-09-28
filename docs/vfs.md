@@ -65,10 +65,11 @@ conformance suite `tests/test_conformance.py`, which runs against both backends)
   backend), `removedir`, `rmtree`
 - *move/copy*: `copy`, `copy_tree`, `move`, plus `subdir()` for a deeper rooted
   view with the same guarantees
-- *file objects*: `vfs.open(path, "r" | "w")` context managers (text-oriented,
-  buffer whole files)
+- *file objects*: `vfs.open(path, "r" | "w" | "rb" | "wb")` — binary,
+  seekable streaming context managers staging through a temp spool, with
+  `read_text()`/`write_text()` convenience on top
 
-**Honest errors**
+**Known errors**
 
 - One exception vocabulary (`errors.py`) raised by the core *and* all backends,
   so `except vfs.NotFound` works regardless of storage. No raw `OSError` leaks.
@@ -125,7 +126,7 @@ works on every backend (§3.6).
 | `glob` | `(pattern) -> list[str]` | `*` stops at `/`, `**` spans depth; results have a leading `/` |
 | `read` | `(path, offset=0, length=None) -> bytes` | ranged reads only where `caps.ranged_read` |
 | `readtext` | `(path, encoding="utf-8", errors="strict") -> str` | |
-| `open` | `(path, mode="r") -> AFile` | modes `r`, `w` (also `rb`, `wb`) |
+| `open` | `(path, mode="r") -> Stream` | binary streaming; modes `r`, `w` (also `rb`, `wb`) |
 | `write` | `(path, data: bytes) -> None` | whole object; overwrites |
 | `writetext` | `(path, text, encoding="utf-8") -> None` | |
 | `append` | `(path, data: bytes) -> None` | read-modify-write; **not atomic** on any backend |
@@ -152,24 +153,41 @@ Mirrors every `VFS` method synchronously (`exists`, `readtext`, `writetext`,
 private event loop. Differences:
 
 - `iterdir`/`walk` return plain iterators.
-- `open()` returns a sync file object (`read`, `readline`, `write`, `close`,
-  iterable by line) usable as `with fs.open(p) as f:`.
+- `open()` returns a sync streaming file object (binary, seekable: `read`,
+  `write`, `seek`, `tell`, `read_text`, `write_text`, `close`) usable as
+  `with fs.open(p, "rb") as f:`.
 - `close()` releases the facade's event loop; usable as a context manager
   (`with SyncVFS(v) as fs:`).
 - Any call made from inside a running event loop raises `SyncInEventLoop` —
   use `await` on the async `VFS` there.
 
-### 3.4 File objects
+### 3.4 File objects (streaming)
 
 ```python
-async with v.open("notes.txt", "w") as f:   # AFile (async)
-    await f.write("hello")
-async with v.open("notes.txt") as f:        # reads whole file into memory
-    text = await f.read()
+async with v.open("notes.txt", "wb") as f:   # Stream (async, binary)
+    await f.write_text("hello")              # text convenience on the binary stream
+async with v.open("video.mp4", "rb") as f:   # read mode: staged, seekable
+    await f.seek(1 << 20)
+    chunk = await f.read(1 << 20)            # 1 MiB window, no whole-file RAM
 ```
 
-Text-oriented; the whole file is buffered on `close()` (write) or on entering
-the block (read). For binary or large data use `read`/`write` (and ranged
+`v.open(path, mode)` returns a `Stream`: binary, seekable, staging through a
+spooled temp file on every backend (memory up to 8 MiB, then spilled to the OS
+temp dir).
+
+- *read* (`"r"`/`"rb"`): the object is staged once on entry — via ranged reads
+  where `caps.ranged_read` — then `read(size)`, `seek(offset, whence)`,
+  `tell()` and `readline()` hit local storage, not the network. A missing path
+  raises `NotFound` on entry; a directory raises `IsADirectory`.
+- *write* (`"w"`/`"wb"`): `write(data)` stages bytes; on a clean `close()`
+  (including normal `async with` exit) the spool is stored with one
+  whole-object `write()` — the backend's atomic put. An exception unwinding
+  through the block **discards** the staged bytes and stores nothing.
+- *text*: `read_text(encoding, errors)` and `write_text(text, encoding)`
+  decode/encode over the binary stream, replacing the old text-only object.
+- the sync facade's `open()` returns the same surface, driven synchronously.
+
+For whole-object transfers, `read`/`write` remain the direct route (and ranged
 `read(offset, length)` where supported).
 
 ### 3.5 Request binding — `vfs.bind` / `vfs.sync_vfs`
@@ -567,7 +585,11 @@ Inside async code, never call the `SyncVFS` facade — it raises
 - **No quota enforcement, no per-user locking** — `usage()`-then-`write()` is
   racy; add a lock if you enforce quotas.
 - **`append()` is read-modify-write** on every backend.
-- **File objects buffer whole files**; stream large data with ranged reads.
+- **Streaming stages through a temp spool.** `open(path, "rb"/"wb")` gives
+  binary, seekable file objects whose bytes stage in a spooled temp file and
+  transfer with one whole-object `write()` on close — never the whole file in
+  RAM, but not an end-to-end pipe either; use `read(offset, length)` ranges
+  when even the spool is too much.
 
 The full rationale and trade-offs are in `README.md`; the behavioural contract
 is executable: `tests/test_conformance.py` (run against both backends) and

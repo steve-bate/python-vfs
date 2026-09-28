@@ -66,6 +66,11 @@
   td.name.dir .nm { color: var(--accent2); cursor: pointer; font-weight: 600; }
   td.name.file .nm { cursor: pointer; }
   td.dim { color: var(--muted); font: 12px var(--mono); }
+  tr.drop-target td { background: rgba(110, 168, 254, .16); box-shadow: inset 2px 0 0 var(--accent); }
+  .crumbs a.drop-target {
+    color: var(--accent2); background: rgba(126, 226, 184, .16);
+    border-radius: 5px; padding: 1px 4px;
+  }
   .icon { margin-right: 6px; }
   .empty { color: var(--muted); font-size: 14px; padding: 22px 8px; text-align: center; }
   button.act {
@@ -79,12 +84,48 @@
     border: 1px solid var(--accent); background: var(--accent); color: #10131a; font-weight: 600;
   }
   button.primary:hover { filter: brightness(1.1); }
-  .dropzone {
-    border: 2px dashed var(--line); border-radius: 10px; padding: 22px;
-    text-align: center; color: var(--muted); cursor: pointer; transition: .15s;
+  /* the file browser doubles as the upload drop target */
+  .browser { position: relative; min-height: 72px; border-radius: 10px; transition: .15s; }
+  .browser.drag { outline: 2px dashed var(--accent); outline-offset: 6px; }
+  .browser.drag::after {
+    content: "Drop to upload into this directory"; position: absolute; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+    font: 12px var(--mono); color: var(--accent); border-radius: 8px;
+    background: rgba(15, 17, 23, .78); pointer-events: none;
   }
-  .dropzone:hover, .dropzone.drag { border-color: var(--accent); color: var(--accent); }
-  .dropzone input { display: none; }
+  /* right-click menu */
+  .ctxmenu {
+    position: fixed; z-index: 30; min-width: 190px; padding: 6px;
+    background: var(--panel2); border: 1px solid var(--line);
+    border-radius: 10px; box-shadow: 0 12px 34px rgba(0, 0, 0, .55);
+  }
+  .ctxmenu[hidden] { display: none; }
+  .ctxmenu .title {
+    font: 11px var(--mono); color: var(--muted); padding: 6px 10px 5px;
+    max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .ctxmenu button {
+    display: block; width: 100%; text-align: left; cursor: pointer;
+    background: none; border: none; color: var(--text);
+    font: 13px var(--mono); padding: 8px 10px; border-radius: 6px;
+  }
+  .ctxmenu button:hover { background: var(--accent); color: #10131a; }
+  .ctxmenu button.danger { color: var(--danger); }
+  .ctxmenu button.danger:hover { background: var(--danger); color: #10131a; }
+  .ctxmenu .sep { height: 1px; background: var(--line); margin: 5px 6px; }
+  dialog .body { padding: 16px; }
+  dialog .body label { display: block; margin-bottom: 8px; }
+  dialog .body input[type=text] { width: 100%; }
+  #promptDlg { width: min(420px, 92vw); }
+  /* file viewer / editor */
+  dialog .head .acts { display: flex; gap: 8px; align-items: center; }
+  dialog .head button.act { font: 12px var(--mono); }
+  #fileText {
+    display: block; width: 100%; min-height: 46vh; max-height: 60vh; resize: vertical;
+    margin: 0; padding: 16px; border: 0; outline: none; background: transparent;
+    color: var(--text); font: 12.5px/1.6 var(--mono); white-space: pre; overflow: auto;
+  }
+  #fileText[hidden] { display: none; }
   .usagebar { height: 6px; border-radius: 4px; background: var(--panel2); overflow: hidden; margin-top: 8px; }
   .usagebar > div { height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent2)); width: 0; transition: width .3s; }
   .kv { display: flex; justify-content: space-between; font: 12px var(--mono); color: var(--muted); }
@@ -116,15 +157,18 @@
     display: flex; justify-content: space-between; align-items: center;
     padding: 12px 16px; border-bottom: 1px solid var(--line); font: 13px var(--mono);
   }
-  dialog .head button { background: none; border: none; color: var(--muted); cursor: pointer; font-size: 16px; }
+  dialog .head button { background: none; border: none; color: var(--muted); cursor: pointer; font-size: 16px; padding: 0; }
+  dialog .head button.act {
+    font-size: 12px; border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px;
+  }
+  dialog .head button.act:hover { color: var(--text); border-color: var(--muted); }
+  #fileSaveBtn { border-color: var(--accent) !important; color: var(--accent) !important; }
   dialog pre {
     margin: 0; padding: 16px; overflow: auto; max-height: 60vh;
     font: 12.5px/1.6 var(--mono); white-space: pre-wrap; word-break: break-word;
   }
   .formgrid { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
   .hint { font-size: 12px; color: var(--muted); margin-top: 8px; }
-  a.dl { color: var(--accent); text-decoration: none; font: 12px var(--mono); }
-  a.dl:hover { text-decoration: underline; }
 </style>
 </head>
 <body>
@@ -171,57 +215,50 @@
     <div class="card">
       <h2>4 · Browse files</h2>
       <div class="crumbs" id="crumbs"></div>
-      <table id="fileTable">
-        <thead><tr><th>Name</th><th>Type</th><th>Size</th><th>Modified</th><th></th></tr></thead>
-        <tbody id="fileRows"></tbody>
-      </table>
-      <div class="empty" id="emptyMsg" hidden>Directory is empty.</div>
-    </div>
-
-    <div class="card">
-      <h2>5 · Upload</h2>
-      <div class="dropzone" id="dropzone">
-        Drop a file here, or click to choose
-        <input type="file" id="fileInput">
+      <div class="browser" id="browser">
+        <table id="fileTable">
+          <thead><tr><th>Name</th><th>Type</th><th>Size</th><th>Modified</th><th></th></tr></thead>
+          <tbody id="fileRows"></tbody>
+        </table>
+        <div class="empty" id="emptyMsg" hidden>Directory is empty — drop files here.</div>
       </div>
-      <p class="hint" id="uploadHint">Drop or choose a file — it uploads straight
-      into the current directory with its own name.</p>
-      <p class="hint">POSTs multipart bytes to <code>/demo/upload/&lt;user&gt;</code>,
-      stored with <code>fs.write()</code> — works for text and binary.</p>
-    </div>
-
-    <div class="card">
-      <h2>6 · Create directory</h2>
-      <div class="formgrid" style="margin-top:0">
-        <input type="text" id="mkdirName" placeholder="directory name">
-        <button class="primary" id="mkdirBtn">mkdir</button>
-      </div>
-      <p class="hint">Creates the directory via <code>ensure_dir()</code> — a real
-      directory on local disk, a zero-byte <code>name/</code> marker object on
-      S3 — so empty folders work on every backend.</p>
-    </div>
-
-    <div class="card">
-      <h2>7 · Move / rename</h2>
-      <div class="formgrid" style="margin-top:0">
-        <input type="text" id="moveSrc" placeholder="src (e.g. /notes.txt)">
-        <input type="text" id="moveDst" placeholder="dst (e.g. /archive/notes.txt)">
-        <button class="primary" id="moveBtn">move</button>
-      </div>
-      <p class="hint">Native rename on local disk, copy+delete on the object store —
-      same API either way.</p>
+      <input type="file" id="fileInput" multiple hidden>
     </div>
   </section>
 </main>
 
-<!-- file content modal -->
+<!-- file content modal; doubles as an editor for small .txt files -->
 <dialog id="fileDlg">
-  <div class="head"><span id="fileDlgTitle"></span><button onclick="fileDlg.close()">✕</button></div>
+  <div class="head">
+    <span id="fileDlgTitle"></span>
+    <span class="acts">
+      <button type="button" class="act" id="fileEditBtn" hidden>Edit</button>
+      <button type="button" class="act" id="fileSaveBtn" hidden>Save</button>
+      <button type="button" onclick="fileDlg.close()">✕</button>
+    </span>
+  </div>
   <pre id="fileDlgPre"></pre>
+  <textarea id="fileText" spellcheck="false" hidden></textarea>
 </dialog>
 <dialog id="jsonDlg">
   <div class="head"><span>response</span><button onclick="jsonDlg.close()">✕</button></div>
   <pre id="jsonDlgPre"></pre>
+</dialog>
+
+<!-- right-click menu, built per-invocation -->
+<div id="ctxMenu" class="ctxmenu" hidden></div>
+
+<!-- one prompt dialog serves both "rename" and "new directory" -->
+<dialog id="promptDlg">
+  <div class="head"><span id="promptTitle"></span><button type="button" onclick="promptDlg.close('')">✕</button></div>
+  <form method="dialog" class="body">
+    <label id="promptLabel" for="promptInput"></label>
+    <input type="text" id="promptInput" autocomplete="off" spellcheck="false">
+    <div class="row" style="justify-content:flex-end;margin-top:14px">
+      <button class="act" type="button" id="promptCancel">Cancel</button>
+      <button class="primary" type="submit" value="ok" id="promptOk">OK</button>
+    </div>
+  </form>
 </dialog>
 
 <div id="toast"></div>
@@ -229,7 +266,7 @@
 <script>
 "use strict";
 /* ------------------------------------------------------------------ state */
-const state = { user: "", dir: "" };
+const state = { user: "", dir: "", entries: [] };
 const $ = (id) => document.getElementById(id);
 const DEFAULT_USERS = ["alice", "bob", "carol"];
 
@@ -314,12 +351,13 @@ function renderUsers() {
 
 /* ------------------------------------------------------------------ browse */
 async function refresh() {
-  if (!state.user) { $("crumbs").textContent = "Pick a user to start."; renderRows([]); return; }
+  if (!state.user) { $("crumbs").textContent = "Pick a user to start."; state.entries = []; renderRows([]); return; }
   try {
     const data = await api("GET",
       `/demo/browse/${encodeURIComponent(state.user)}?dir=${encodeURIComponent(state.dir)}`);
     renderCrumbs();
-    renderRows(data.entries || []);
+    state.entries = data.entries || [];
+    renderRows(state.entries);
     loadUsage();
   } catch { /* toast already shown */ }
 }
@@ -332,6 +370,7 @@ function renderCrumbs() {
   const root = document.createElement("a");
   root.textContent = `${state.user}:/`;
   root.href = "#"; root.onclick = (e) => { e.preventDefault(); go(""); };
+  attachDropTarget(root, "");
   cr.appendChild(root);
   for (const p of parts) {
     path = join(path, p);
@@ -339,8 +378,26 @@ function renderCrumbs() {
     const a = document.createElement("a");
     a.textContent = p; a.href = "#";
     a.onclick = (e) => { e.preventDefault(); go(path); };
+    attachDropTarget(a, path);
     cr.appendChild(sep); cr.appendChild(a);
   }
+}
+
+/* breadcrumbs accept drops too: plain drag copies, shift-drag moves */
+function attachDropTarget(el, dir) {
+  el.addEventListener("dragover", (ev) => {
+    if (!dragSrc) return;
+    ev.preventDefault();
+    ev.dataTransfer.dropEffect = ev.shiftKey ? "move" : "copy";
+    el.classList.add("drop-target");
+  });
+  el.addEventListener("dragleave", () => el.classList.remove("drop-target"));
+  el.addEventListener("drop", (ev) => {
+    if (!dragSrc) return;
+    ev.preventDefault();
+    el.classList.remove("drop-target");
+    dropEntry(dragSrc, dir, ev.shiftKey);
+  });
 }
 
 function renderRows(entries) {
@@ -350,14 +407,36 @@ function renderRows(entries) {
   $("fileTable").hidden = entries.length === 0;
   for (const e of entries) {
     const tr = document.createElement("tr");
+    tr.dataset.name = e.name;
+    tr.draggable = true;
+    tr.addEventListener("dragstart", (ev) => {
+      dragSrc = e;
+      ev.dataTransfer.effectAllowed = "copyMove";
+      ev.dataTransfer.setData("text/plain", "/" + join(state.dir, e.name));
+    });
+    tr.addEventListener("dragend", () => { dragSrc = null; clearDropTargets(); });
+    if (e.is_dir) {
+      // dropping an item on a folder row moves or copies it inside
+      tr.addEventListener("dragover", (ev) => {
+        if (!dragSrc || dragSrc === e) return;
+        ev.preventDefault();
+        ev.dataTransfer.dropEffect = ev.shiftKey ? "move" : "copy";
+        tr.classList.add("drop-target");
+      });
+      tr.addEventListener("dragleave", () => tr.classList.remove("drop-target"));
+      tr.addEventListener("drop", (ev) => {
+        if (!dragSrc || dragSrc === e) return;
+        ev.preventDefault();
+        tr.classList.remove("drop-target");
+        dropEntry(dragSrc, join(state.dir, e.name), ev.shiftKey);
+      });
+    }
     const nameTd = document.createElement("td");
     nameTd.className = "name " + (e.is_dir ? "dir" : "file");
     nameTd.innerHTML = e.is_dir ? "📁" : "📄";
-    nameTd.innerHTML += ` <span class="nm">${e.name}</span>`;
-    nameTd.onclick = () => {
-      if (e.is_dir) go(join(state.dir, e.name));
-      else viewFile(e);
-    };
+    nameTd.innerHTML += ` <span class="nm"></span>`;
+    nameTd.querySelector(".nm").textContent = e.name;
+    nameTd.onclick = () => { if (e.is_dir) go(join(state.dir, e.name)); else viewFile(e); };
     const type = document.createElement("td");
     type.className = "dim"; type.textContent = e.is_dir ? "directory" : "file";
     const size = document.createElement("td");
@@ -366,17 +445,12 @@ function renderRows(entries) {
     mtime.className = "dim"; mtime.textContent = fmtTime(e.mtime);
     const ops = document.createElement("td");
     ops.style.textAlign = "right"; ops.style.whiteSpace = "nowrap";
-    if (!e.is_dir) {
-      const dl = document.createElement("a");
-      dl.className = "dl"; dl.textContent = "download";
-      dl.href = `/demo/raw/${encodeURIComponent(state.user)}/${encodeURI(join(state.dir, e.name).replace(/^\/+/, ""))}`;
-      dl.setAttribute("download", e.name);
-      ops.appendChild(dl);
-    }
-    const del = document.createElement("button");
-    del.className = "act danger"; del.textContent = "delete"; del.style.marginLeft = "8px";
-    del.onclick = () => deleteEntry(e);
-    ops.appendChild(del);
+    const menuBtn = document.createElement("button");
+    menuBtn.className = "act"; menuBtn.textContent = "⋮";
+    menuBtn.title = "actions";
+    menuBtn.onclick = (ev) => { ev.stopPropagation(); openMenu(ev, e); };
+    ops.appendChild(menuBtn);
+    tr.addEventListener("contextmenu", (ev) => { ev.preventDefault(); openMenu(ev, e); });
     tr.append(nameTd, type, size, mtime, ops);
     tb.appendChild(tr);
   }
@@ -386,6 +460,82 @@ function go(dir) {
   state.dir = dir;
   pushUrl();
   refresh();
+}
+
+/* the row currently being dragged (HTML5 DnD hides dataTransfer during dragover) */
+let dragSrc = null;
+function clearDropTargets() {
+  document.querySelectorAll("tr.drop-target").forEach((tr) => tr.classList.remove("drop-target"));
+}
+
+/* ------------------------------------------------------------ context menu */
+function downloadUrl(e) { return rawUrl(join(state.dir, e.name)); }
+
+function rawUrl(path) {
+  return `/demo/raw/${encodeURIComponent(state.user)}/` +
+    encodeURI(path.replace(/^\/+/, ""));
+}
+
+function openMenu(ev, entry) {
+  const menu = $("ctxMenu");
+  menu.innerHTML = "";
+  const title = document.createElement("div");
+  title.className = "title";
+  title.textContent = entry ? "/" + join(state.dir, entry.name) : "/" + state.dir + "/";
+  menu.appendChild(title);
+
+  const item = (label, fn, danger) => {
+    const b = document.createElement("button");
+    if (danger) b.className = "danger";
+    b.textContent = label;
+    b.onclick = () => { closeMenu(); fn(); };
+    menu.appendChild(b);
+  };
+  const sep = () => {
+    const d = document.createElement("div"); d.className = "sep"; menu.appendChild(d);
+  };
+
+  if (entry) {
+    if (entry.is_dir) item("Open", () => go(join(state.dir, entry.name)));
+    else item("Preview", () => viewFile(entry));
+    if (canEdit(entry)) item("Edit", () => viewFile(entry, true));
+    if (!entry.is_dir) item("Download", () => downloadEntry(entry));
+    item("Rename…", () => renameEntry(entry));
+    sep();
+    item("Delete", () => deleteEntry(entry), true);
+    sep();
+  }
+  // Always reachable — the table can fill the panel, leaving no empty space.
+  item("New directory…", () => newDirectory());
+
+  menu.hidden = false;
+  const r = menu.getBoundingClientRect();
+  const x = Math.min(ev.clientX, innerWidth - r.width - 8);
+  const y = Math.min(ev.clientY, innerHeight - r.height - 8);
+  menu.style.left = Math.max(8, x) + "px";
+  menu.style.top = Math.max(8, y) + "px";
+}
+
+function closeMenu() { $("ctxMenu").hidden = true; }
+
+/* ------------------------------------------------------------- dialog util */
+function promptDialog({ title, label, value = "", ok = "OK" }) {
+  const dlg = $("promptDlg"), input = $("promptInput");
+  $("promptTitle").textContent = title;
+  $("promptLabel").textContent = label;
+  $("promptOk").textContent = ok;
+  input.value = value;
+  dlg.returnValue = "";                       // a bare Escape closes with ""
+  $("promptCancel").onclick = () => dlg.close("");
+  return new Promise((resolve) => {
+    // Submitting (OK button / Enter) closes the dialog with the button's value,
+    // so read the field itself rather than dlg.returnValue.
+    dlg.addEventListener("close",
+      () => resolve(dlg.returnValue === "ok" ? input.value.trim() : ""),
+      { once: true });
+    dlg.showModal();
+    input.focus(); input.select();
+  });
 }
 
 /* -------------------------------------------------------------- operations */
@@ -399,34 +549,112 @@ async function loadUsage() {
   } catch { $("usageBytes").textContent = "—"; }
 }
 
-async function upload() {
+/* Upload every dropped/selected file into the current directory, one at a time
+   so the trace stays readable and progress is per-file. */
+async function uploadFiles(files) {
   if (!state.user) return toast("pick a user first", true);
-  const input = $("fileInput");
-  const f = input.files[0];
-  if (!f) return toast("choose a file", true);
-  const form = new FormData();
-  form.append("path", state.dir);      // target the current directory
-  form.append("file", f);
-  await api("POST", `/demo/upload/${encodeURIComponent(state.user)}`,
-    { body: form });   // browser sets the multipart boundary
-  toast(`uploaded ${f.name}`);
-  input.value = "";
+  const list = Array.from(files || []);
+  if (!list.length) return;
+  for (const f of list) {
+    const form = new FormData();
+    form.append("path", state.dir);      // target the current directory
+    form.append("file", f);
+    try {
+      await api("POST", `/demo/upload/${encodeURIComponent(state.user)}`, { body: form });
+      toast(`uploaded ${f.name}`);
+    } catch { /* toast already shown */ }
+  }
   refresh();
 }
 
-async function mkdir() {
+async function newDirectory() {
   if (!state.user) return toast("pick a user first", true);
-  const name = $("mkdirName").value.trim();
-  if (!name) return toast("enter a directory name", true);
+  const name = (await promptDialog({
+    title: "New directory", label: "Directory name in /" + state.dir + "/",
+    value: "", ok: "Create",
+  })).trim();
+  if (!name) return;
   const form = new FormData();
   form.append("name", name);
   form.append("dir", state.dir);
   try {
     await api("POST", `/demo/mkdir/${encodeURIComponent(state.user)}`, { body: form });
     toast(`created /${join(state.dir, name)}`);
-    $("mkdirName").value = "";
     refresh();
-  } catch (e) { /* Unsupported surfaces as toast */ }
+  } catch { /* Unsupported surfaces as toast */ }
+}
+
+async function renameEntry(e) {
+  const next = (await promptDialog({
+    title: "Rename", label: `Rename /${join(state.dir, e.name)} to:`,
+    value: e.name, ok: "Rename",
+  })).trim();
+  if (!next || next === e.name) return;
+  const src = join(state.dir, e.name), dst = join(state.dir, next);
+  const form = new FormData();
+  form.append("src", src); form.append("dst", dst);
+  try {
+    await api("POST", `/demo/move/${encodeURIComponent(state.user)}`, { body: form });
+    toast(`renamed → ${next}`);
+    refresh();
+  } catch { }
+}
+
+function downloadEntry(e) {
+  const a = document.createElement("a");
+  a.href = downloadUrl(e);
+  a.download = e.name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+/* drag an item onto a folder or a breadcrumb: plain drag copies, shift moves */
+async function dropEntry(src, targetDir, isMove) {
+  const from = join(state.dir, src.name);
+  const to = join(targetDir, src.name);
+  if (from === to) return;
+  const where = targetDir ? `${targetDir}/` : ":/";
+  try {
+    if (isMove) {
+      const form = new FormData();
+      form.append("src", from); form.append("dst", to);
+      await api("POST", `/demo/move/${encodeURIComponent(state.user)}`, { body: form });
+      toast(`moved ${src.name} → ${where}`);
+    } else {
+      await copyEntryTo(from, src.is_dir, targetDir, src.name);
+      toast(`copied ${src.name} → ${where}`);
+    }
+    refresh();
+  } catch { }
+}
+
+/* UI-only copy: walk the source through the existing browse/raw/upload/mkdir
+   endpoints. Files round-trip as bytes, directories are recreated recursively. */
+async function copyEntryTo(srcPath, isDir, dstDir, name) {
+  if (isDir) {
+    const form = new FormData();
+    form.append("name", name); form.append("dir", dstDir);
+    await api("POST", `/demo/mkdir/${encodeURIComponent(state.user)}`, { body: form });
+    const children = await browseDir(srcPath);
+    for (const c of children) {
+      await copyEntryTo(join(srcPath, c.name), c.is_dir, join(dstDir, name), c.name);
+    }
+    return;
+  }
+  const res = await fetch(rawUrl(srcPath));
+  trace("GET", srcPath, res.status);
+  if (!res.ok) { toast(`${res.status} reading /${srcPath}`, true); throw new Error(); }
+  const form = new FormData();
+  form.append("path", dstDir);
+  form.append("file", new File([await res.blob()], name));
+  await api("POST", `/demo/upload/${encodeURIComponent(state.user)}`, { body: form });
+}
+
+async function browseDir(dir) {
+  const d = await api("GET",
+    `/demo/browse/${encodeURIComponent(state.user)}?dir=${encodeURIComponent(dir)}`);
+  return d.entries || [];
 }
 
 async function deleteEntry(e) {
@@ -441,29 +669,45 @@ async function deleteEntry(e) {
   } catch { }
 }
 
-async function move() {
-  if (!state.user) return toast("pick a user first", true);
-  const src = $("moveSrc").value.trim(), dst = $("moveDst").value.trim();
-  if (!src || !dst) return toast("enter src and dst", true);
-  const form = new FormData();
-  form.append("src", src); form.append("dst", dst);
-  try {
-    await api("POST", `/demo/move/${encodeURIComponent(state.user)}`, { body: form });
-    toast(`moved ${src} → ${dst}`);
-    $("moveSrc").value = ""; $("moveDst").value = "";
-    refresh();
-  } catch { }
-}
+/* a file is editable here when it is a small .txt */
+const EDIT_MAX = 5 * 1024;                     // 5 KiB
+const canEdit = (e) => !e.is_dir && /\.txt$/i.test(e.name) &&
+  e.size != null && e.size < EDIT_MAX;
 
-async function viewFile(e) {
+async function viewFile(e, startEditing = false) {
   const p = join(state.dir, e.name);
   if (e.size > 512 * 1024) return toast("file too large to preview (>512 KiB)", true);
   try {
     const text = await $readText(p);
     $("fileDlgTitle").textContent = `${state.user}:/${p}  ·  ${fmtBytes(e.size)}`;
     $("fileDlgPre").textContent = text;
+    $("fileText").value = text;
+    $("fileSaveBtn").dataset.path = p.replace(/^\/+/, "");
+    $("fileEditBtn").dataset.editable = canEdit(e) ? "1" : "";
+    setEditor(startEditing && canEdit(e));
     $("fileDlg").showModal();
   } catch { }
+}
+
+/* the textarea (and Save) appear only while editing; Edit only for .txt < 5 KiB */
+function setEditor(on) {
+  const editable = $("fileEditBtn").dataset.editable === "1";
+  $("fileDlgPre").hidden = on;
+  $("fileText").hidden = !on;
+  $("fileEditBtn").hidden = !editable || on;
+  $("fileSaveBtn").hidden = !on;
+  if (on) $("fileText").focus();
+}
+
+async function saveFile() {
+  const path = $("fileSaveBtn").dataset.path;
+  const res = await fetch(`/files/${encodeURIComponent(state.user)}/${encodeURI(path)}`,
+    { method: "PUT", body: $("fileText").value });
+  trace("PUT", `/files/${state.user}/${path}`, res.status);
+  if (!res.ok) return toast(res.status + " saving /" + path, true);
+  toast(`saved /${path}`);
+  $("fileDlg").close();
+  refresh();
 }
 
 async function $readText(p) {
@@ -485,21 +729,37 @@ async function whoami() {
 }
 
 /* -------------------------------------------------------------- boot & io */
-const dz = $("dropzone");
-dz.onclick = () => $("fileInput").click();
-dz.ondragover = (e) => { e.preventDefault(); dz.classList.add("drag"); };
-dz.ondragleave = () => dz.classList.remove("drag");
-dz.ondrop = (e) => {
-  e.preventDefault(); dz.classList.remove("drag");
-  $("fileInput").files = e.dataTransfer.files;
-  upload();
-};
-$("fileInput").onchange = () => {
-  if ($("fileInput").files[0]) upload();
-};
-$("mkdirBtn").onclick = mkdir;
-$("moveBtn").onclick = move;
+const browser = $("browser");
+function markDrag(on) { browser.classList.toggle("drag", on); }
+browser.addEventListener("dragover", (e) => {
+  if (!state.user || dragSrc) return;   // internal row drag: not an upload
+  e.preventDefault(); markDrag(true);
+});
+browser.addEventListener("dragleave", (e) => {
+  if (!browser.contains(e.relatedTarget)) markDrag(false);
+});
+browser.addEventListener("drop", (e) => {
+  if (!state.user || dragSrc) return;   // a row drop handles itself
+  e.preventDefault(); markDrag(false);
+  uploadFiles(e.dataTransfer.files);
+});
+
+/* empty space in the browser (not a row) opens the "New directory" menu */
+browser.addEventListener("contextmenu", (e) => {
+  if (e.target.closest("tr")) return;   // row menus handle themselves
+  e.preventDefault(); openMenu(e, null);
+});
+
+/* the hidden file input is a keyboard/click fallback for the drop target */
+$("fileInput").onchange = () => { uploadFiles($("fileInput").files); $("fileInput").value = ""; };
 $("whoamiBtn").onclick = whoami;
+$("fileEditBtn").onclick = () => setEditor(true);
+$("fileSaveBtn").onclick = saveFile;
+
+window.addEventListener("click", (e) => { if (!e.target.closest("#ctxMenu")) closeMenu(); });
+window.addEventListener("resize", closeMenu);
+window.addEventListener("keydown", (e) => { if (e.key === "Escape") closeMenu(); });
+window.addEventListener("scroll", closeMenu, true);
 
 (async function boot() {
   renderUsers();

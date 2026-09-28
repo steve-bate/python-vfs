@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from typing import Any, AsyncIterator, Awaitable, Coroutine, Iterator, TypeVar
+from typing import (Any, AsyncIterator, Awaitable, Coroutine, Iterator,
+                    TypeVar)
 
 from .backend import Capabilities
 from .core import VFS
@@ -122,64 +123,118 @@ class SyncVFS:
     def subdir(self, path: str) -> "SyncVFS":
         return SyncVFS(self._run(self._async.subdir(path)))
 
-    def open(self, path: str, mode: str = "r") -> "_SyncFile":
-        return _SyncFile(self._async, path, mode)
+    def open(self, path: str, mode: str = "r") -> "_SyncStream":
+        return _SyncStream(self._async, path, mode)
 
 
-class _SyncFile:
-    """Sync file object wrapping the async AFile, so `with fs.open(p) as f` works
-    in Flask code without the caller ever seeing a coroutine."""
+class _SyncStream:
+    """Sync streaming file object wrapping the async core Stream, so
+    `with fs.open(p, "rb") as f:` works in Flask code without the caller
+    ever seeing a coroutine. Binary-first and seekable; `read_text()` and
+    `write_text()` give the old text-object convenience."""
 
     def __init__(self, vfs: VFS, path: str, mode: str = "r") -> None:
         self._vfs = vfs
         self._path = path
         self._mode = mode
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._file: Any = None
+        self._stream: Any = None
 
     def _get_loop(self) -> asyncio.AbstractEventLoop:
         if self._loop is None:
             self._loop = asyncio.new_event_loop()
         return self._loop
 
-    def __enter__(self) -> "_SyncFile":
-        afile = self._vfs.open(self._path, self._mode)
-        self._file = self._get_loop().run_until_complete(afile.__aenter__())
+    def _enter(self) -> Any:
+        stream = self._vfs.open(self._path, self._mode)
+        return self._get_loop().run_until_complete(stream.__aenter__())
+
+    def __enter__(self) -> "_SyncStream":
+        self._stream = self._enter()
         return self
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
-        if self._file is not None:
-            self._get_loop().run_until_complete(self._file.__aexit__(exc_type, exc, tb))
-
-    def read(self, size: int | None = None) -> str:
-        if self._file is None:
-            raise VFSError("file not opened")
-        out: str = self._get_loop().run_until_complete(self._file.read(size))
-        return out
-
-    def readline(self) -> str:
-        if self._file is None:
-            raise VFSError("file not opened")
-        out: str = self._get_loop().run_until_complete(self._file.readline())
-        return out
-
-    def write(self, s: str) -> int:
-        if self._file is None:
-            raise VFSError("file not opened")
-        written: int = self._get_loop().run_until_complete(self._file.write(s))
-        return written
-
-    def close(self) -> None:
-        if self._file is not None:
-            self._get_loop().run_until_complete(self._file.close())
-            self._file = None
+        if self._stream is not None:
+            self._get_loop().run_until_complete(
+                self._stream.__aexit__(exc_type, exc, tb))
+            self._stream = None
         if self._loop is not None and not self._loop.is_closed():
             self._loop.close()
             self._loop = None
 
-    def __iter__(self) -> Iterator[str]:
-        while True:
-            line = self.readline()
-            if not line:
-                return
-            yield line
+    def _need_stream(self) -> Any:
+        if self._stream is None:
+            raise VFSError("file not opened (use 'with fs.open(...)')")
+        return self._stream
+
+    # ---------- binary ----------
+    def read(self, size: int | None = -1) -> bytes:
+        out: bytes = self._get_loop().run_until_complete(
+            self._need_stream().read(size))
+        return out
+
+    def write(self, data: bytes) -> int:
+        written: int = self._get_loop().run_until_complete(
+            self._need_stream().write(data))
+        return written
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        pos: int = self._get_loop().run_until_complete(
+            self._need_stream().seek(offset, whence))
+        return pos
+
+    def tell(self) -> int:
+        pos: int = self._get_loop().run_until_complete(
+            self._need_stream().tell())
+        return pos
+
+    def flush(self) -> None:
+        self._get_loop().run_until_complete(self._need_stream().flush())
+
+    def readline(self) -> bytes:
+        line: bytes = self._get_loop().run_until_complete(
+            self._need_stream().readline())
+        return line
+
+    # ---------- text convenience ----------
+    def read_text(self, encoding: str = "utf-8", errors: str = "strict") -> str:
+        text: str = self._get_loop().run_until_complete(
+            self._need_stream().read_text(encoding, errors))
+        return text
+
+    def write_text(self, text: str, encoding: str = "utf-8") -> int:
+        written: int = self._get_loop().run_until_complete(
+            self._need_stream().write_text(text, encoding))
+        return written
+
+    def close(self) -> None:
+        if self._stream is not None:
+            self._get_loop().run_until_complete(self._stream.aclose())
+            self._stream = None
+        if self._loop is not None and not self._loop.is_closed():
+            self._loop.close()
+            self._loop = None
+
+    # ---------- introspection ----------
+    def readable(self) -> bool:
+        out: bool = self._need_stream().readable()
+        return out
+
+    def writable(self) -> bool:
+        out: bool = self._need_stream().writable()
+        return out
+
+    def seekable(self) -> bool:
+        return True
+
+    @property
+    def closed(self) -> bool:
+        return self._stream is None
+
+    @property
+    def name(self) -> str:
+        return "/" + self._path
+
+    @property
+    def mode(self) -> str:
+        return self._mode

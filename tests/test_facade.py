@@ -52,10 +52,27 @@ def test_sync_facade_context_manager(tmp_path: pathlib.Path) -> None:
 def test_sync_file_object(tmp_path: pathlib.Path) -> None:
     with SyncVFS(VFS(FileSystemBackend(str(tmp_path)))) as s:
         with s.open("f.txt", "w") as f:
-            f.write("line1\n")
-            f.write("line2\n")
+            f.write_text("line1\n")
+            f.write_text("line2\n")
         with s.open("f.txt", "r") as f:
-            assert list(f) == ["line1\n", "line2\n"]
+            assert f.read_text() == "line1\nline2\n"
+
+
+def test_sync_stream_binary_seek(tmp_path: pathlib.Path) -> None:
+    payload = bytes(range(256)) * 4
+    with SyncVFS(VFS(FileSystemBackend(str(tmp_path)))) as s:
+        with s.open("blob.bin", "wb") as f:
+            assert f.writable() and not f.readable()
+            f.write(payload)
+        with s.open("blob.bin", "rb") as f:
+            assert f.readable() and f.seekable() and not f.writable()
+            f.seek(256)
+            assert f.tell() == 256
+            assert f.read(4) == payload[256:260]
+            f.seek(0)
+            assert f.read(1 << 20) == payload[:1 << 20]
+            f.seek(-4, 2)
+            assert f.read() == payload[-4:]
 
 
 def test_sync_facade_ensure_dir(tmp_path: pathlib.Path) -> None:
