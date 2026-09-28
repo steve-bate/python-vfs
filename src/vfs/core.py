@@ -98,11 +98,13 @@ class VFS:
         if e is None:
             if key and await self._children_of(key):
                 return {"name": posixpath.basename(key), "path": "/" + key,
-                        "type": "directory", "size": 0, "mtime": None}
+                        "type": "directory", "size": 0, "mtime": None,
+                        "read_only": None, "mount": False}
             raise NotFound(path)
         return {"name": posixpath.basename(key) if key else "/", "path": "/" + key,
                 "type": "directory" if e.is_dir else "file",
-                "size": 0 if e.is_dir else e.size, "mtime": e.mtime}
+                "size": 0 if e.is_dir else e.size, "mtime": e.mtime,
+                "read_only": e.read_only, "mount": e.mount}
 
     async def size(self, path: str) -> int:
         info = await self.info(path)

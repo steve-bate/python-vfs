@@ -55,7 +55,10 @@ conformance suite `tests/test_conformance.py`, which runs against both backends)
 - *paths*: `.` segments dropped, inner `..` resolved, escaping `..` rejected,
   control characters rejected, `\` treated as a separator, non-`str` rejected
 - *metadata*: `exists`, `isfile`, `isdir`, `info`, `size`, `usage` (byte total,
-  the basis for a quota)
+  the basis for a quota). `Entry.read_only` / `info()["read_only"]` reports the
+  per-path read-only attribute from both sources — a mode with no write bit on a
+  writable backend, or a read-only mount — and mutating a read-only path raises
+  `ReadOnly` (a subclass of `Unsupported`).
 - *listing*: `listdir`, `iterdir` (optionally recursive), `walk`, `glob`
   (`*`/`?`/`[seq]` stop at `/`; `**` spans any depth)
 - *read/write*: whole-object `read`/`write` (bytes), `readtext`/`writetext`,
@@ -117,7 +120,7 @@ works on every backend (§3.6).
 |---|---|---|
 | `exists` | `(path) -> bool` | |
 | `isfile` / `isdir` | `(path) -> bool` | `isdir` also recognises implied dirs on object stores |
-| `info` | `(path) -> dict` | `{"name", "path", "type", "size", "mtime"}` |
+| `info` | `(path) -> dict` | `{"name", "path", "type", "size", "mtime", "read_only", "mount"}`; `read_only` is tri-state (`True`/`False`/`None`), `mount` marks a mount-point directory |
 | `size` | `(path) -> int` | |
 | `usage` | `(path="") -> int` | recursive byte total under `path` |
 | `listdir` | `(path="") -> list[str]` | direct children, basenames, sorted |
@@ -243,8 +246,15 @@ await v.ensure_dir("uploads/2026")     # disk: a directory; object store: a mark
 | `ensure_dir(key) -> None` | idempotent; real dir or `key + "/"` marker object; `NotADirectory` if a file is in the way |
 | `scope(prefix, *, create=False) -> Backend` | a view rooted at `prefix`, sharing storage; containment anchored at *that* root |
 
-`Entry` is `key, size, mtime, is_dir=False`; keys are backend-relative, no
-leading slash.
+`Entry` is `key, size, mtime, is_dir=False, read_only=None, mount=False`; keys
+are backend-relative, no leading slash. `read_only` is tri-state: `True` known
+read-only (a mode with no write bit, or under a read-only mount), `False` known
+writable, `None` unknown (object stores carry no per-object permissions).
+`mount` marks a mount-point directory in a composite: such a directory can never
+be renamed or deleted (that would disturb the mount) even when the mount is
+writable inside, so callers offering rename/delete should treat it as
+protected. It is kept separate from `read_only` because a writable mount's
+*contents* are still writable.
 
 ### 3.7 Capabilities
 
@@ -274,6 +284,7 @@ All subclass `VFSError`. Core and backends raise the same vocabulary.
 | `DirectoryNotEmpty` | `removedir` with children |
 | `InvalidPath` | escaping path, control characters, non-`str` path, bad user id, writing the root |
 | `Unsupported` | the backend cannot do this natively (no rename, no empty dirs) |
+| `ReadOnly` | a mutating call targeted a read-only path: a mode with no write bit, or anything under a read-only mount (subclass of `Unsupported`) |
 | `Conflict` | reserved for check-then-act races |
 | `MountConflict` | mounting over/nested with an existing mount, or removing/renaming across a mount point (§3.9) |
 | `SyncInEventLoop` | sync API called inside a running event loop |
@@ -296,7 +307,7 @@ await cb.mount("shared", shared, read_only=True)
 
 v = VFS(cb)
 await v.write("objects/key.json", b"...")       # routed to S3
-await v.readtext("shared/notes.txt")            # read-only: writes raise Unsupported
+await v.readtext("shared/notes.txt")            # read-only: writes raise ReadOnly
 await v.write("local.txt", b"on the root")      # routed to the root backend
 ```
 
@@ -308,7 +319,7 @@ await v.write("local.txt", b"on the root")      # routed to the root backend
   |---|---|---|
   | `path` | `str` | where the mount appears; normalised like any path, but the empty path, `..`, or control characters raise `InvalidPath` (no mount at the root) |
   | `target` | `Backend \| VFS` | a backend, or a VFS whose scoped backend is mounted (mounting a rooted VFS anchors at *that* root, not the storage root) |
-  | `read_only` | `bool = False` | wrap so `write`/`delete`/`mkdir`/`rmtree`/`rename` raise `Unsupported`; reads/listing pass through, and `subdir()` keeps the wrapper |
+  | `read_only` | `bool = False` | wrap so `write`/`delete`/`mkdir`/`rmtree`/`rename` raise `ReadOnly` (a subclass of `Unsupported`); reads/listing pass through, `Entry.read_only` is `True` for everything under it, and `subdir()` keeps the wrapper |
   | `on_shadow` | `"allow"` \| `"error"` | `"allow"` (default) silently shadows root keys under `path`; `"error"` raises `AlreadyExists` if the root holds anything there |
 
   `mount` raises `MountConflict` on a duplicate or nested mount, `InvalidPath`
@@ -322,8 +333,9 @@ await v.write("local.txt", b"on the root")      # routed to the root backend
   `AlreadyExists`, if the root already holds keys there. `unmount()` makes them
   visible again.
 - **Read-only mounts** wrap the target so `write`/`delete`/`mkdir`/`rmtree`/
-  `rename` raise `Unsupported`; reads and listing pass through. `subdir()` into a
-  read-only mount preserves the wrapper.
+  `rename` raise `ReadOnly`; reads and listing pass through, and every entry the
+  mount reports carries `read_only=True`. `subdir()` into a read-only mount
+  preserves the wrapper.
 - **Protected mount points**: `rmtree`/`rename` at a mount point — or an
   `rmtree` that would reach *over* one — raise `MountConflict`, so shadowed root
   keys are never disturbed behind the caller's back.

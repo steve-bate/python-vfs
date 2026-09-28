@@ -20,6 +20,16 @@ class Unsupported(VFSError):
     """Backend cannot do this natively (no rename, no empty directories, ...)."""
 
 
+class ReadOnly(Unsupported):
+    """The target is read-only, so mutating it is refused.
+
+    Raised for a file/directory whose mode has no write bit, and for anything
+    under a read-only mount. Subclasses `Unsupported` so existing
+    `except Unsupported` handlers (and the read-only mount's original error
+    type) keep working.
+    """
+
+
 class Conflict(VFSError):
     """Lost a concurrent race between check and act."""
 
@@ -44,6 +54,6 @@ class NoVFSBound(VFSError):
 
 __all__ = [
     "VFSError", "NotFound", "NotADirectory", "IsADirectory", "AlreadyExists",
-    "DirectoryNotEmpty", "InvalidPath", "Unsupported", "Conflict",
+    "DirectoryNotEmpty", "InvalidPath", "Unsupported", "ReadOnly", "Conflict",
     "MountConflict", "SyncInEventLoop", "NoVFSBound",
 ]

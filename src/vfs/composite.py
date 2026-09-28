@@ -34,12 +34,17 @@ from typing import TYPE_CHECKING, AsyncIterator
 
 from .backend import Backend, Capabilities, Entry
 from .errors import (AlreadyExists, InvalidPath, IsADirectory, MountConflict,
-                     NotFound, Unsupported)
+                     NotFound, ReadOnly, Unsupported)
 
 if TYPE_CHECKING:
     from .core import VFS
 
 _INVALID = re.compile(r"[\x00-\x1f]")
+
+
+def _as_read_only(e: Entry) -> Entry:
+    """The same entry, marked read-only (a read-only mount makes every path so)."""
+    return Entry(e.key, e.size, e.mtime, e.is_dir, True, e.mount)
 
 
 def _norm_mount(path: str) -> str:
@@ -195,9 +200,11 @@ class CompositeBackend:
         backend, mpath, rest = self._route(prefix)
         if backend is not self._root:
             # at/under a mount: the whole subtree is the mount's.
+            ro_mount = isinstance(backend, ReadOnlyBackend)
             async for e in backend.list(rest, recursive=recursive):
                 yield Entry(f"{mpath}/{e.key}" if e.key else mpath,
-                            e.size, e.mtime, e.is_dir)
+                            e.size, e.mtime, e.is_dir,
+                            True if ro_mount else e.read_only, e.mount)
             return
 
         seen: set[str] = set()
@@ -218,13 +225,15 @@ class CompositeBackend:
                     k = f"{mpath}/{e.key}"
                     if k not in seen:
                         seen.add(k)
-                        yield Entry(k, e.size, e.mtime)
+                        yield Entry(k, e.size, e.mtime, False, e.read_only, e.mount)
             else:
                 child = f"{prefix}/{_top_segment(mpath, prefix)}" if prefix \
                     else _top_segment(mpath, prefix)
                 if child not in seen:
                     seen.add(child)
-                    yield Entry(child, 0, 0.0, is_dir=True)
+                    yield Entry(child, 0, 0.0, is_dir=True,
+                                read_only=True if isinstance(mb, ReadOnlyBackend) else None,
+                                mount=True)
 
     # ---------- metadata / read ----------
     async def stat(self, key: str) -> Entry | None:
@@ -232,11 +241,13 @@ class CompositeBackend:
         if backend is self._root:
             return await self._root.stat(key)
         if not rest:
-            return Entry(key, 0, 0.0, is_dir=True)   # the mount point itself
+            return Entry(key, 0, 0.0, is_dir=True,
+                         read_only=True if isinstance(backend, ReadOnlyBackend) else None,
+                         mount=True)
         e = await backend.stat(rest)
         if e is None:
             return None
-        return Entry(key, e.size, e.mtime, e.is_dir)
+        return Entry(key, e.size, e.mtime, e.is_dir, e.read_only, e.mount)
 
     async def read(self, key: str, offset: int = 0, length: int | None = None) -> bytes:
         backend, _mpath, rest = self._route(key)
@@ -347,31 +358,32 @@ class ReadOnlyBackend:
 
     async def list(self, prefix: str, *, recursive: bool = False) -> AsyncIterator[Entry]:
         async for e in self._inner.list(prefix, recursive=recursive):
-            yield e
+            yield _as_read_only(e)
 
     async def stat(self, key: str) -> Entry | None:
-        return await self._inner.stat(key)
+        e = await self._inner.stat(key)
+        return None if e is None else _as_read_only(e)
 
     async def read(self, key: str, offset: int = 0, length: int | None = None) -> bytes:
         return await self._inner.read(key, offset, length)
 
     async def write(self, key: str, data: bytes) -> None:
-        raise Unsupported("mount is read-only")
+        raise ReadOnly("mount is read-only")
 
     async def delete(self, key: str) -> None:
-        raise Unsupported("mount is read-only")
+        raise ReadOnly("mount is read-only")
 
     async def mkdir(self, key: str) -> None:
-        raise Unsupported("mount is read-only")
+        raise ReadOnly("mount is read-only")
 
     async def ensure_dir(self, key: str) -> None:
-        raise Unsupported("mount is read-only")
+        raise ReadOnly("mount is read-only")
 
     async def rmtree(self, key: str) -> None:
-        raise Unsupported("mount is read-only")
+        raise ReadOnly("mount is read-only")
 
     async def rename(self, src: str, dst: str) -> None:
-        raise Unsupported("mount is read-only")
+        raise ReadOnly("mount is read-only")
 
 
 __all__ = ["CompositeBackend", "ReadOnlyBackend"]

@@ -14,8 +14,8 @@ from .core import VFS
 from .core import Stream
 from .errors import (
     AlreadyExists, Conflict, DirectoryNotEmpty, InvalidPath, IsADirectory,
-    MountConflict, NoVFSBound, NotADirectory, NotFound, SyncInEventLoop,
-    Unsupported, VFSError,
+    MountConflict, NoVFSBound, NotADirectory, NotFound, ReadOnly,
+    SyncInEventLoop, Unsupported, VFSError,
 )
 from .sync import SyncVFS
 
@@ -24,7 +24,7 @@ __all__ = [
     "FileSystemBackend", "LocalBackend", "AsyncMemoryObjectStore", "S3Backend",
     "VFSError",
     "NotFound", "NotADirectory", "IsADirectory", "AlreadyExists",
-    "DirectoryNotEmpty", "InvalidPath", "Unsupported", "Conflict",
+    "DirectoryNotEmpty", "InvalidPath", "Unsupported", "ReadOnly", "Conflict",
     "MountConflict", "SyncInEventLoop", "NoVFSBound",
     "CompositeBackend", "ReadOnlyBackend",
     "bind", "unbind", "current", "open_vfs", "sync_vfs", "user_vfs",

@@ -71,8 +71,8 @@ from typing import Any, cast, Iterator
 
 from vfs import (
     AsyncMemoryObjectStore, Backend, CompositeBackend, FileSystemBackend,
-    InvalidPath, IsADirectory, NotADirectory, NotFound, SyncVFS, Unsupported,
-    VFS, bind, sync_vfs, unbind,
+    InvalidPath, IsADirectory, MountConflict, NotADirectory, NotFound, ReadOnly,
+    SyncVFS, Unsupported, VFS, bind, sync_vfs, unbind,
 )
 
 if sys.version_info >= (3, 11):
@@ -304,6 +304,8 @@ def flask_file(user: str, rel: str) -> Response | tuple[Response, int]:
         return jsonify({"deleted": rel})
     except InvalidPath as e:
         return jsonify({"error": str(e)}), 400
+    except ReadOnly as e:
+        return jsonify({"error": str(e)}), 403
     except NotFound as e:
         return jsonify({"error": str(e)}), 404
 
@@ -343,6 +345,15 @@ def demo_browse(user: str) -> Response | tuple[Response, int]:
     basenames; `info` classifies each entry so the UI can show size and mtime.
     Object stores have no real dirs, so a name that only appears as a key prefix
     still reports `type: directory` (the core's implied-dir handling).
+
+    Each entry also carries the tri-state `read_only` and the `mount` marker
+    from `info`, and the response reports the current directory's own
+    `read_only` so the UI can hide edit/delete (and other mutations) where they
+    would be refused. A read-only mount — and anything under it — reports
+    `read_only: true`. A mount-point directory reports `mount: true` even when
+    it is writable: it can never be renamed or deleted (that would disturb the
+    mount), so the UI withholds those actions, while writes *inside* it remain
+    available.
     """
     fs = sync_vfs()
     dir_ = request.args.get("dir", "")
@@ -352,7 +363,10 @@ def demo_browse(user: str) -> Response | tuple[Response, int]:
             sub = f"{dir_}/{name}" if dir_ else name
             info = fs.info(sub)
             entries.append({**info, "is_dir": info["type"] == "directory"})
-        return jsonify({"user": user, "dir": "/" + dir_, "entries": entries})
+        # The root has no `info` of its own (and is never a read-only mount here).
+        here_ro = fs.info(dir_)["read_only"] is True if dir_ else False
+        return jsonify({"user": user, "dir": "/" + dir_, "entries": entries,
+                        "read_only": here_ro})
     except (InvalidPath, NotADirectory) as e:
         return jsonify({"error": str(e)}), 400
     except NotFound as e:
@@ -389,6 +403,8 @@ def demo_upload(user: str) -> Response | tuple[Response, int]:
         return jsonify({"error": str(e)}), 400
     except IsADirectory as e:
         return jsonify({"error": str(e)}), 400
+    except ReadOnly as e:
+        return jsonify({"error": str(e)}), 403
 
 
 @flask_app.route("/demo/mkdir/<user>", methods=["POST"])
@@ -413,6 +429,8 @@ def demo_mkdir(user: str) -> Response | tuple[Response, int]:
         return jsonify({"error": str(e)}), 400
     except NotADirectory as e:
         return jsonify({"error": str(e)}), 400
+    except ReadOnly as e:
+        return jsonify({"error": str(e)}), 403
 
 
 @flask_app.route("/demo/delete/<user>", methods=["POST"])
@@ -430,6 +448,11 @@ def demo_delete(user: str) -> Response | tuple[Response, int]:
         return jsonify({"deleted": "/" + rel})
     except InvalidPath as e:
         return jsonify({"error": str(e)}), 400
+    except ReadOnly as e:
+        return jsonify({"error": str(e)}), 403
+    except MountConflict as e:
+        # e.g. a mount point, which cannot be deleted (only unmounted)
+        return jsonify({"error": str(e)}), 409
     except NotFound as e:
         return jsonify({"error": str(e)}), 404
 
@@ -447,6 +470,10 @@ def demo_move(user: str) -> Response | tuple[Response, int]:
         return jsonify({"moved": "/" + src, "to": "/" + dst})
     except InvalidPath as e:
         return jsonify({"error": str(e)}), 400
+    except ReadOnly as e:
+        return jsonify({"error": str(e)}), 403
+    except MountConflict as e:
+        return jsonify({"error": str(e)}), 409
     except NotFound as e:
         return jsonify({"error": str(e)}), 404
     except Unsupported as e:

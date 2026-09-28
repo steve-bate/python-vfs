@@ -39,6 +39,20 @@ class Entry:
     size: int
     mtime: float
     is_dir: bool = False
+    # Tri-state so "cannot tell" is distinct from "writable":
+    #   True  -> known read-only (a POSIX mode with no write bit, or a
+    #            read-only mount the entry sits under)
+    #   False -> known writable (the backend reports mode bits and they allow it)
+    #   None  -> unknown (object stores carry no per-object permissions)
+    # This is a permission *attribute*, not merely mount policy: a writable mount
+    # can still contain individual read-only files.
+    read_only: bool | None = None
+    # True for a mount-point directory in a composite. Such a directory can never
+    # be renamed or deleted (that would disturb the mount) even when the mount is
+    # writable — so callers that offer rename/delete treat it as read-only. Its
+    # *contents* may still be writable, which is why this is not folded into
+    # `read_only`.
+    mount: bool = False
 
 
 @dataclass(frozen=True)

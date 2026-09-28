@@ -266,7 +266,7 @@
 <script>
 "use strict";
 /* ------------------------------------------------------------------ state */
-const state = { user: "", dir: "", entries: [] };
+const state = { user: "", dir: "", entries: [], readOnly: false };
 const $ = (id) => document.getElementById(id);
 const DEFAULT_USERS = ["alice", "bob", "carol"];
 
@@ -351,12 +351,13 @@ function renderUsers() {
 
 /* ------------------------------------------------------------------ browse */
 async function refresh() {
-  if (!state.user) { $("crumbs").textContent = "Pick a user to start."; state.entries = []; renderRows([]); return; }
+  if (!state.user) { $("crumbs").textContent = "Pick a user to start."; state.entries = []; state.readOnly = false; renderRows([]); return; }
   try {
     const data = await api("GET",
       `/demo/browse/${encodeURIComponent(state.user)}?dir=${encodeURIComponent(state.dir)}`);
     renderCrumbs();
     state.entries = data.entries || [];
+    state.readOnly = data.read_only === true;
     renderRows(state.entries);
     loadUsage();
   } catch { /* toast already shown */ }
@@ -436,6 +437,12 @@ function renderRows(entries) {
     nameTd.innerHTML = e.is_dir ? "📁" : "📄";
     nameTd.innerHTML += ` <span class="nm"></span>`;
     nameTd.querySelector(".nm").textContent = e.name;
+    if (e.read_only || e.mount) {
+      const lock = document.createElement("span");
+      lock.className = "dim"; lock.textContent = " 🔒";
+      lock.title = e.mount && !e.read_only ? "mount point" : "read-only";
+      nameTd.appendChild(lock);
+    }
     nameTd.onclick = () => { if (e.is_dir) go(join(state.dir, e.name)); else viewFile(e); };
     const type = document.createElement("td");
     type.className = "dim"; type.textContent = e.is_dir ? "directory" : "file";
@@ -479,9 +486,11 @@ function rawUrl(path) {
 function openMenu(ev, entry) {
   const menu = $("ctxMenu");
   menu.innerHTML = "";
+  const entryRO = !!(entry && (entry.read_only || entry.mount));
   const title = document.createElement("div");
   title.className = "title";
-  title.textContent = entry ? "/" + join(state.dir, entry.name) : "/" + state.dir + "/";
+  title.textContent = (entry ? "/" + join(state.dir, entry.name) : "/" + state.dir + "/") +
+    (entryRO ? (entry.mount && !entry.read_only ? "  (mount)" : "  (read-only)") : "");
   menu.appendChild(title);
 
   const item = (label, fn, danger) => {
@@ -500,13 +509,18 @@ function openMenu(ev, entry) {
     else item("Preview", () => viewFile(entry));
     if (canEdit(entry)) item("Edit", () => viewFile(entry, true));
     if (!entry.is_dir) item("Download", () => downloadEntry(entry));
-    item("Rename…", () => renameEntry(entry));
-    sep();
-    item("Delete", () => deleteEntry(entry), true);
-    sep();
+    // mutations only where the entry is not read-only and not a mount point
+    // (a mount directory can never be renamed or deleted, even when writable
+    //  inside — its contents may still accept writes)
+    if (!entryRO) {
+      item("Rename…", () => renameEntry(entry));
+      sep();
+      item("Delete", () => deleteEntry(entry), true);
+      sep();
+    }
   }
-  // Always reachable — the table can fill the panel, leaving no empty space.
-  item("New directory…", () => newDirectory());
+  // Only when the current directory itself accepts writes.
+  if (!state.readOnly) item("New directory…", () => newDirectory());
 
   menu.hidden = false;
   const r = menu.getBoundingClientRect();
@@ -553,6 +567,7 @@ async function loadUsage() {
    so the trace stays readable and progress is per-file. */
 async function uploadFiles(files) {
   if (!state.user) return toast("pick a user first", true);
+  if (state.readOnly) return toast("directory is read-only", true);
   const list = Array.from(files || []);
   if (!list.length) return;
   for (const f of list) {
@@ -569,6 +584,7 @@ async function uploadFiles(files) {
 
 async function newDirectory() {
   if (!state.user) return toast("pick a user first", true);
+  if (state.readOnly) return toast("directory is read-only", true);
   const name = (await promptDialog({
     title: "New directory", label: "Directory name in /" + state.dir + "/",
     value: "", ok: "Create",
@@ -612,6 +628,10 @@ function downloadEntry(e) {
 /* drag an item onto a folder or a breadcrumb: plain drag copies, shift moves */
 async function dropEntry(src, targetDir, isMove) {
   const from = join(state.dir, src.name);
+  if (isMove && (state.readOnly || src.read_only || src.mount)) {
+    return toast(src.read_only ? "source is read-only" :
+      src.mount ? "source is a mount point" : "directory is read-only", true);
+  }
   const to = join(targetDir, src.name);
   if (from === to) return;
   const where = targetDir ? `${targetDir}/` : ":/";
@@ -669,9 +689,9 @@ async function deleteEntry(e) {
   } catch { }
 }
 
-/* a file is editable here when it is a small .txt */
+/* a file is editable here when it is a small, writable .txt */
 const EDIT_MAX = 5 * 1024;                     // 5 KiB
-const canEdit = (e) => !e.is_dir && /\.txt$/i.test(e.name) &&
+const canEdit = (e) => !e.is_dir && !e.read_only && /\.txt$/i.test(e.name) &&
   e.size != null && e.size < EDIT_MAX;
 
 async function viewFile(e, startEditing = false) {

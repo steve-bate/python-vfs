@@ -15,7 +15,12 @@ import tempfile
 from typing import AsyncIterator
 
 from .backend import Capabilities, Entry
-from .errors import NotADirectory, NotFound, Unsupported
+from .errors import NotADirectory, NotFound, ReadOnly, Unsupported
+
+
+def _mode_read_only(st: os.stat_result) -> bool:
+    """The POSIX read-only attribute: nobody has write permission."""
+    return st.st_mode & 0o222 == 0
 
 
 class FileSystemBackend:
@@ -132,9 +137,11 @@ class FileSystemBackend:
                             continue
                         if os.path.isfile(real):
                             rst = os.stat(real)
-                            out.append(Entry(rel, rst.st_size, rst.st_mtime))
+                            out.append(Entry(rel, rst.st_size, rst.st_mtime,
+                                             read_only=_mode_read_only(rst)))
                         continue
-                    out.append(Entry(rel, st.st_size, st.st_mtime))
+                    out.append(Entry(rel, st.st_size, st.st_mtime,
+                                     read_only=_mode_read_only(st)))
             return out
         with os.scandir(base) as it:
             for e in it:
@@ -147,16 +154,21 @@ class FileSystemBackend:
                     except Unsupported:
                         continue            # out-of-root link: invisible in every mode
                     if os.path.isdir(real):
-                        out.append(Entry(rel, 0, os.stat(real).st_mtime, is_dir=True))
+                        rst = os.stat(real)
+                        out.append(Entry(rel, 0, rst.st_mtime, is_dir=True,
+                                         read_only=_mode_read_only(rst)))
                     elif os.path.isfile(real):
                         rst = os.stat(real)
-                        out.append(Entry(rel, rst.st_size, rst.st_mtime))
+                        out.append(Entry(rel, rst.st_size, rst.st_mtime,
+                                         read_only=_mode_read_only(rst)))
                     continue
                 st = e.stat(follow_symlinks=False)
                 if e.is_dir(follow_symlinks=False):
-                    out.append(Entry(rel, 0, st.st_mtime, is_dir=True))
+                    out.append(Entry(rel, 0, st.st_mtime, is_dir=True,
+                                     read_only=_mode_read_only(st)))
                 elif e.is_file(follow_symlinks=False):
-                    out.append(Entry(rel, st.st_size, st.st_mtime))
+                    out.append(Entry(rel, st.st_size, st.st_mtime,
+                                     read_only=_mode_read_only(st)))
         return out
 
     # --- symlink policy helper ---
@@ -186,7 +198,8 @@ class FileSystemBackend:
             st = os.stat(real)
         except OSError:             # symlink loop (ELOOP) or a race with a delete
             return None
-        return Entry(key, st.st_size, st.st_mtime, is_dir=os.path.isdir(real))
+        return Entry(key, st.st_size, st.st_mtime, is_dir=os.path.isdir(real),
+                     read_only=_mode_read_only(st))
 
     def _read(self, key: str, offset: int, length: int | None) -> bytes:
         if self._link_hidden(key):
@@ -203,8 +216,24 @@ class FileSystemBackend:
                 f.seek(offset)
             return f.read() if length is None else f.read(length)
 
+    @staticmethod
+    def _refuse_read_only(real: str, key: str) -> None:
+        """Refuse to mutate a regular file whose mode has no write bit.
+
+        POSIX itself would allow the replace/unlink when the *directory* is
+        writable, so this deliberately enforces the read-only attribute the
+        metadata advertises — otherwise `Entry.read_only` and behaviour disagree.
+        """
+        try:
+            st = os.stat(real)
+        except OSError:
+            return
+        if stat.S_ISREG(st.st_mode) and _mode_read_only(st):
+            raise ReadOnly(key)
+
     def _write(self, key: str, data: bytes) -> None:
         target = self._target(key)
+        self._refuse_read_only(target, key)
         os.makedirs(os.path.dirname(target) or self.root, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target) or self.root)
         try:
@@ -227,6 +256,7 @@ class FileSystemBackend:
         real = self._path(key)
         if not os.path.lexists(real) or os.path.isdir(real):
             raise NotFound(key)
+        self._refuse_read_only(real, key)
         os.unlink(real)
 
     def _mkdir(self, key: str) -> None:
@@ -260,6 +290,9 @@ class FileSystemBackend:
         if not os.path.lexists(s):
             raise NotFound(src)
         d = self._target(dst)
+        if os.path.lexists(d):
+            # clobbering an existing read-only file is a write to it
+            self._refuse_read_only(d, dst)
         os.makedirs(os.path.dirname(d) or self.root, exist_ok=True)
         os.replace(s, d)
 
