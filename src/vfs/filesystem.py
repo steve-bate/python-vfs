@@ -18,9 +18,25 @@ from .backend import Capabilities, Entry
 from .errors import NotADirectory, NotFound, ReadOnly, Unsupported
 
 
+# `tempfile.mkstemp` creates files 0600 by design. A written file should carry
+# the deployment's normal mode instead, so capture the umask once at import
+# (the get-and-restore dance is not safe to repeat from worker threads).
+_UMASK = os.umask(0)
+os.umask(_UMASK)
+_DEFAULT_FILE_MODE = 0o666 & ~_UMASK
+
+
 def _mode_read_only(st: os.stat_result) -> bool:
     """The POSIX read-only attribute: nobody has write permission."""
     return st.st_mode & 0o222 == 0
+
+
+def _written_mode(target: str) -> int:
+    """A written file keeps its prior mode, or gets the umask default."""
+    try:
+        return stat.S_IMODE(os.stat(target).st_mode)
+    except OSError:
+        return _DEFAULT_FILE_MODE
 
 
 class FileSystemBackend:
@@ -235,10 +251,12 @@ class FileSystemBackend:
         target = self._target(key)
         self._refuse_read_only(target, key)
         os.makedirs(os.path.dirname(target) or self.root, exist_ok=True)
+        mode = _written_mode(target)
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target) or self.root)
         try:
             with os.fdopen(fd, "wb") as f:
                 f.write(data)
+            os.chmod(tmp, mode)
             os.replace(tmp, target)         # atomic on POSIX
         finally:
             if os.path.exists(tmp):
