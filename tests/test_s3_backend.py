@@ -59,7 +59,7 @@ def test_caps_are_object_store_shaped(backend: S3Backend) -> None:
 
 def test_write_read_roundtrip(vfs: VFS) -> None:
     run(vfs.write("a/b/c.txt", b"hello s3"))
-    assert run(vfs.readtext("a/b/c.txt")) == "hello s3"
+    assert run(vfs.read_text("a/b/c.txt")) == "hello s3"
     assert run(vfs.read("a/b/c.txt")) == b"hello s3"
 
 
@@ -149,23 +149,23 @@ def test_scope_hides_siblings(backend: S3Backend) -> None:
     alice = backend.scope("users/alice")
     bob = backend.scope("users/bob")
     va, vb = VFS(alice), VFS(bob)
-    run(va.writetext("notes.txt", "alice's"))
-    run(vb.writetext("notes.txt", "bob's"))
+    run(va.write_text("notes.txt", "alice's"))
+    run(vb.write_text("notes.txt", "bob's"))
 
-    assert run(va.readtext("notes.txt")) == "alice's"
+    assert run(va.read_text("notes.txt")) == "alice's"
     assert run(va.listdir("")) == ["notes.txt"]
     with pytest.raises((InvalidPath, NotFound)):
-        run(va.readtext("../bob/notes.txt"))    # core rejects the traversal form
+        run(va.read_text("../bob/notes.txt"))    # core rejects the traversal form
     with pytest.raises(NotFound):
-        run(va.readtext("users/bob/notes.txt"))  # containment hides the sibling
+        run(va.read_text("users/bob/notes.txt"))  # containment hides the sibling
 
 
 def test_scope_create_flag_is_ignored_on_flat_stores(backend: S3Backend) -> None:
     """Object stores have no dirs to create; scope(create=False) still works."""
     scoped = backend.scope("brand/new", create=False)
     v = VFS(scoped)
-    run(v.writetext("f.txt", "x"))            # implicit intermediate structure
-    assert run(v.readtext("f.txt")) == "x"
+    run(v.write_text("f.txt", "x"))            # implicit intermediate structure
+    assert run(v.read_text("f.txt")) == "x"
 
 
 # ------------------------------------------------------------ ensure_dir markers
@@ -212,7 +212,7 @@ def test_rename_raises_unsupported(vfs: VFS) -> None:
     # the core falls back to copy+delete when native_rename is missing, so
     # `move` itself succeeds — the *backend* is what refuses native rename.
     run(vfs.move("src.txt", "dst.txt"))
-    assert run(vfs.readtext("dst.txt")) == "x"
+    assert run(vfs.read_text("dst.txt")) == "x"
     assert not run(vfs.exists("src.txt"))
     assert not vfs.caps.native_rename
 
@@ -225,7 +225,7 @@ def test_rmtree_removes_prefix_and_markers(vfs: VFS) -> None:
     run(vfs.rmtree("tree/sub"))
     assert not run(vfs.exists("tree/sub"))
     assert run(vfs.exists("tree/other.txt"))
-    assert run(vfs.readtext("tree/other.txt")) == "y"
+    assert run(vfs.read_text("tree/other.txt")) == "y"
 
 
 def test_rmtree_root_refused(vfs: VFS) -> None:
@@ -247,8 +247,8 @@ def test_copy_and_copy_tree(vfs: VFS) -> None:
     run(vfs.write("dir/two.txt", b"2"))
     run(vfs.copy("one.txt", "one-copy.txt"))
     run(vfs.copy_tree("dir", "dir-copy"))
-    assert run(vfs.readtext("one-copy.txt")) == "1"
-    assert run(vfs.readtext("dir-copy/two.txt")) == "2"
+    assert run(vfs.read_text("one-copy.txt")) == "1"
+    assert run(vfs.read_text("dir-copy/two.txt")) == "2"
 
 
 # ------------------------------------------------------------ multi-tenant
@@ -256,10 +256,10 @@ def test_user_vfs_isolation(backend: S3Backend) -> None:
     from vfs import user_vfs
     alice = user_vfs(backend, "alice")
     bob = user_vfs(backend, "bob")
-    run(alice.writetext("secret.txt", "a"))
-    run(bob.writetext("secret.txt", "b"))
-    assert run(alice.readtext("secret.txt")) == "a"
-    assert run(bob.readtext("secret.txt")) == "b"
+    run(alice.write_text("secret.txt", "a"))
+    run(bob.write_text("secret.txt", "b"))
+    assert run(alice.read_text("secret.txt")) == "a"
+    assert run(bob.read_text("secret.txt")) == "b"
     assert run(alice.listdir("")) == ["secret.txt"]
 
 

@@ -72,15 +72,15 @@ def root_entries(vfs: VFS) -> list[str]:
 # ---------------------------------------------------------------- paths
 def test_relative_and_absolute_paths_are_equivalent(vfs: VFS) -> None:
     run(vfs.write("a/b.txt", b"x"))
-    assert run(vfs.readtext("/a/b.txt")) == "x"
-    assert run(vfs.readtext("a//b.txt")) == "x"
-    assert run(vfs.readtext("./a/./b.txt")) == "x"
+    assert run(vfs.read_text("/a/b.txt")) == "x"
+    assert run(vfs.read_text("a//b.txt")) == "x"
+    assert run(vfs.read_text("./a/./b.txt")) == "x"
 
 
 def test_inner_dotdot_is_resolved(vfs: VFS) -> None:
     run(vfs.mkdir("d", parents=True)) if vfs.caps.real_dirs else None
     run(vfs.write("a/b.txt", b"x"))
-    assert run(vfs.readtext("a/../a/b.txt")) == "x"
+    assert run(vfs.read_text("a/../a/b.txt")) == "x"
 
 
 @pytest.mark.parametrize("bad", ["../x", "/../x", "..", "a/../../x"])
@@ -108,7 +108,7 @@ def test_control_characters_are_rejected(vfs: VFS, bad: str) -> None:
 
 def test_backslash_treated_as_separator(vfs: VFS) -> None:
     run(vfs.write("a\\b.txt", b"x"))
-    assert run(vfs.readtext("a/b.txt")) == "x"
+    assert run(vfs.read_text("a/b.txt")) == "x"
 
 
 def test_non_str_path_rejected(vfs: VFS) -> None:
@@ -123,19 +123,19 @@ def test_write_read_roundtrip(vfs: VFS) -> None:
     assert run(vfs.read("f.bin", 1, 1)) == b"\x01"
 
 
-def test_writetext_utf8(vfs: VFS) -> None:
+def test_write_text_utf8(vfs: VFS) -> None:
     text = "héllo wörld \U0001F600"
-    run(vfs.writetext("u.txt", text))
-    assert run(vfs.readtext("u.txt")) == text
+    run(vfs.write_text("u.txt", text))
+    assert run(vfs.read_text("u.txt")) == text
     assert run(vfs.size("u.txt")) == len(text.encode())
 
 
 def test_unicode_normalisation_is_not_silently_applied(vfs: VFS) -> None:
     a, b = "café", unicodedata.normalize("NFD", "café")
-    run(vfs.writetext(a + ".txt", "a"))
-    run(vfs.writetext(b + ".txt", "b"))
-    assert run(vfs.readtext(a + ".txt")) == "a"
-    assert run(vfs.readtext(b + ".txt")) == "b"
+    run(vfs.write_text(a + ".txt", "a"))
+    run(vfs.write_text(b + ".txt", "b"))
+    assert run(vfs.read_text(a + ".txt")) == "a"
+    assert run(vfs.read_text(b + ".txt")) == "b"
 
 
 def test_overwrite_is_idempotent(vfs: VFS) -> None:
@@ -271,10 +271,10 @@ def test_ensure_dir_is_idempotent(vfs: VFS) -> None:
 
 
 def test_ensure_dir_on_file_raises_notadirectory(vfs: VFS) -> None:
-    run(vfs.writetext("f.txt", "x"))
+    run(vfs.write_text("f.txt", "x"))
     with pytest.raises(NotADirectory):
         run(vfs.ensure_dir("f.txt"))
-    assert run(vfs.readtext("f.txt")) == "x"       # untouched
+    assert run(vfs.read_text("f.txt")) == "x"       # untouched
 
 
 def test_ensure_dir_on_root_and_existing_dir_is_noop(vfs: VFS) -> None:
@@ -307,7 +307,7 @@ def test_ensure_dir_marker_prefix_lists_as_directory(vfs: VFS) -> None:
 def test_ensure_dir_marker_is_never_a_file_entry(vfs: VFS) -> None:
     """Zero-byte markers are excluded from enumeration and byte totals."""
     run(vfs.ensure_dir("d"))
-    run(vfs.writetext("d/keep.txt", "12345"))
+    run(vfs.write_text("d/keep.txt", "12345"))
     run(vfs.ensure_dir("d"))                       # marker + a real child
     assert run(vfs.listdir("d")) == ["keep.txt"]   # no "" / "/" phantom entry
     assert run(vfs.usage("")) == 5                 # marker contributes 0 bytes
@@ -330,9 +330,9 @@ def test_ensure_dir_only_dir_survives_rmtree_and_removedir(vfs: VFS) -> None:
 def test_ensure_dir_marker_not_copied_as_a_file(vfs: VFS) -> None:
     """copy_tree enumerates; the marker must not become a destination object."""
     run(vfs.ensure_dir("src"))
-    run(vfs.writetext("src/f.txt", "x"))
+    run(vfs.write_text("src/f.txt", "x"))
     run(vfs.copy_tree("src", "dst"))
-    assert run(vfs.readtext("dst/f.txt")) == "x"
+    assert run(vfs.read_text("dst/f.txt")) == "x"
     assert run(vfs.listdir("dst")) == ["f.txt"]
     assert run(vfs.usage("dst")) == 1
     run(vfs.ensure_dir("dst"))                     # and dst is a real directory
@@ -346,10 +346,10 @@ def test_ensure_dir_rejects_traversal(vfs: VFS) -> None:
 
 
 def test_ensure_dir_rejects_file_in_parent_component(vfs: VFS) -> None:
-    run(vfs.writetext("afile", "x"))
+    run(vfs.write_text("afile", "x"))
     with pytest.raises(NotADirectory):
         run(vfs.ensure_dir("afile/sub"))
-    assert run(vfs.readtext("afile")) == "x"
+    assert run(vfs.read_text("afile")) == "x"
 
 
 def test_ensure_dir_marks_parents_so_they_survive(vfs: VFS) -> None:
@@ -365,7 +365,7 @@ def test_ensure_dir_marks_parents_so_they_survive(vfs: VFS) -> None:
 def test_ensure_dir_rmtree_removes_markers_without_trace(vfs: VFS) -> None:
     run(vfs.ensure_dir("t/a/b"))
     run(vfs.ensure_dir("t/empty"))
-    run(vfs.writetext("t/f.txt", "zz"))
+    run(vfs.write_text("t/f.txt", "zz"))
     run(vfs.rmtree("t"))
     assert not run(vfs.exists("t")) and root_entries(vfs) == []
     assert run(vfs.usage("")) == 0
@@ -543,18 +543,18 @@ def test_subdir_isolates(vfs: VFS) -> None:
     run(vfs.write("bob/secret.txt", b"b"))
     alice = run(vfs.subdir("alice"))
     bob = run(vfs.subdir("bob"))
-    assert run(alice.readtext("secret.txt")) == "a"
-    assert run(bob.readtext("secret.txt")) == "b"
+    assert run(alice.read_text("secret.txt")) == "a"
+    assert run(bob.read_text("secret.txt")) == "b"
     assert run(alice.listdir("")) == ["secret.txt"]
     with pytest.raises(NotFound):
-        run(alice.readtext("bob/secret.txt"))
+        run(alice.read_text("bob/secret.txt"))
 
 
 def test_subdir_cannot_escape_up(vfs: VFS) -> None:
     run(vfs.write("alice/secret.txt", b"a"))
     alice = run(vfs.subdir("alice"))
     with pytest.raises(InvalidPath):
-        run(alice.readtext("../bob/secret.txt"))
+        run(alice.read_text("../bob/secret.txt"))
 
 
 def test_subdir_deep_chain(vfs: VFS) -> None:
@@ -562,7 +562,7 @@ def test_subdir_deep_chain(vfs: VFS) -> None:
     v = run(vfs.subdir("a"))
     v = run(v.subdir("b"))
     v = run(v.subdir("c"))
-    assert run(v.readtext("f.txt")) == "x"
+    assert run(v.read_text("f.txt")) == "x"
 
 
 def test_subdir_missing_raises(vfs: VFS) -> None:
@@ -664,7 +664,7 @@ def test_open_write_text_helper(vfs: VFS) -> None:
         async with vfs.open("s/t2.txt", "wb") as f:
             await f.write_text("héllo wörld")
     run(go())
-    assert run(vfs.readtext("s/t2.txt")) == "héllo wörld"
+    assert run(vfs.read_text("s/t2.txt")) == "héllo wörld"
 
 
 def test_open_exception_discards_staged_bytes(vfs: VFS) -> None:

@@ -61,7 +61,7 @@ conformance suite `tests/test_conformance.py`, which runs against both backends)
   `ReadOnly` (a subclass of `Unsupported`).
 - *listing*: `listdir`, `iterdir` (optionally recursive), `walk`, `glob`
   (`*`/`?`/`[seq]` stop at `/`; `**` spans any depth)
-- *read/write*: whole-object `read`/`write` (bytes), `readtext`/`writetext`,
+- *read/write*: whole-object `read`/`write` (bytes), `read_text`/`write_text`,
   ranged `read(offset, length)` where supported, `append` (read-modify-write),
   `touch`
 - *directories*: `mkdir(parents=True)` (strict), `ensure_dir` (idempotent, any
@@ -128,10 +128,10 @@ works on every backend (§3.6).
 | `walk` | `(path="")` | async iterator of `(path, dirs, files)` |
 | `glob` | `(pattern) -> list[str]` | `*` stops at `/`, `**` spans depth; results have a leading `/` |
 | `read` | `(path, offset=0, length=None) -> bytes` | ranged reads only where `caps.ranged_read` |
-| `readtext` | `(path, encoding="utf-8", errors="strict") -> str` | |
+| `read_text` | `(path, encoding="utf-8", errors="strict") -> str` | |
 | `open` | `(path, mode="r") -> Stream` | binary streaming; modes `r`, `w` (also `rb`, `wb`) |
 | `write` | `(path, data: bytes) -> None` | whole object; overwrites |
-| `writetext` | `(path, text, encoding="utf-8") -> None` | |
+| `write_text` | `(path, text, encoding="utf-8") -> None` | |
 | `append` | `(path, data: bytes) -> None` | read-modify-write; **not atomic** on any backend |
 | `touch` | `(path) -> None` | |
 | `mkdir` | `(path, *, parents=False) -> None` | strict: `AlreadyExists` / `Unsupported` without real dirs |
@@ -151,7 +151,7 @@ use, and anything that could escape the root raises `InvalidPath`.
 
 ### 3.3 `SyncVFS` — the sync facade
 
-Mirrors every `VFS` method synchronously (`exists`, `readtext`, `writetext`,
+Mirrors every `VFS` method synchronously (`exists`, `read_text`, `write_text`,
 `listdir`, `glob`, `mkdir`, `move`, ...) by driving the same coroutines on a
 private event loop. Differences:
 
@@ -202,8 +202,8 @@ token = vfs.bind(v)      # bind for this request/task; also remembers thread-loc
 vfs.unbind(token)        # reset at teardown
 
 vfs.current()            # the bound VFS; NoVFSBound if nothing bound
-await vfs.open_vfs().readtext("f")   # async callers
-vfs.sync_vfs().readtext("f")         # sync callers (facade cached per VFS)
+await vfs.open_vfs().read_text("f")   # async callers
+vfs.sync_vfs().read_text("f")         # sync callers (facade cached per VFS)
 ```
 
 This is what lets route handlers ignore how the VFS was constructed (§4.4).
@@ -307,7 +307,7 @@ await cb.mount("shared", shared, read_only=True)
 
 v = VFS(cb)
 await v.write("objects/key.json", b"...")       # routed to S3
-await v.readtext("shared/notes.txt")            # read-only: writes raise ReadOnly
+await v.read_text("shared/notes.txt")            # read-only: writes raise ReadOnly
 await v.write("local.txt", b"on the root")      # routed to the root backend
 ```
 
@@ -366,9 +366,9 @@ from vfs import FileSystemBackend, VFS
 v = VFS(FileSystemBackend("/tmp/vfs-demo"))
 
 async def main() -> None:
-    await v.writetext("greeting.txt", "hello\n")
+    await v.write_text("greeting.txt", "hello\n")
 
-    print(await v.readtext("greeting.txt"))   # hello
+    print(await v.read_text("greeting.txt"))   # hello
     print(await v.listdir(""))                # ['greeting.txt']
     info = await v.info("greeting.txt")
     print(info["type"], info["size"])         # file 6
@@ -376,14 +376,14 @@ async def main() -> None:
 
     await v.mkdir("docs")                     # real dirs on disk; skip on object stores
     docs = await v.subdir("docs")             # deeper root, same guarantees
-    await docs.writetext("readme.md", "# docs\n")
-    print(await v.readtext("docs/readme.md")) # # docs
+    await docs.write_text("readme.md", "# docs\n")
+    print(await v.read_text("docs/readme.md")) # # docs
 
 asyncio.run(main())
 ```
 
-Paths are always root-relative and normalised: `v.readtext("/greeting.txt")`
-and `v.readtext("./greeting.txt")` hit the same object; `v.readtext("../x")`
+Paths are always root-relative and normalised: `v.read_text("/greeting.txt")`
+and `v.read_text("./greeting.txt")` hit the same object; `v.read_text("../x")`
 raises `InvalidPath`.
 
 ### 4.2 Multi-tenant roots
@@ -398,13 +398,13 @@ alice = user_vfs(backend, "alice")
 bob = user_vfs(backend, "bob")
 
 async def main() -> None:
-    await alice.writetext("notes.txt", "alice's notes")
-    await bob.writetext("notes.txt", "bob's notes")
+    await alice.write_text("notes.txt", "alice's notes")
+    await bob.write_text("notes.txt", "bob's notes")
 
-    print(await alice.readtext("notes.txt"))  # alice's notes
+    print(await alice.read_text("notes.txt"))  # alice's notes
     print(await alice.listdir(""))            # ['notes.txt'] — bob's file invisible
     try:
-        await alice.readtext("../bob/notes.txt")
+        await alice.read_text("../bob/notes.txt")
     except InvalidPath as e:
         print("blocked:", e)                  # blocked: path escapes root: '../bob/notes.txt'
 
@@ -431,9 +431,9 @@ from vfs import FileSystemBackend, VFS
 v = VFS(FileSystemBackend("/tmp/vfs-demo"))
 
 async def main() -> None:
-    await v.writetext("a/x.txt", "1")
-    await v.writetext("a/y.txt", "1")
-    await v.writetext("b.txt", "1")
+    await v.write_text("a/x.txt", "1")
+    await v.write_text("a/y.txt", "1")
+    await v.write_text("b.txt", "1")
 
     print(await v.listdir(""))                        # ['a', 'b.txt']
     print([p async for p in v.iterdir()])             # ['/a', '/b.txt']
@@ -486,9 +486,9 @@ def files(user: str, rel: str):
     fs = sync_vfs()                          # the bound user's filesystem
     try:
         if request.method == "GET":
-            return Response(fs.readtext(rel), mimetype="text/plain")
+            return Response(fs.read_text(rel), mimetype="text/plain")
         if request.method == "PUT":
-            fs.writetext(rel, request.get_data(as_text=True))
+            fs.write_text(rel, request.get_data(as_text=True))
             return jsonify({"written": rel}), 201
         fs.remove(rel)
         return jsonify({"deleted": rel})
@@ -580,7 +580,7 @@ head = await v.read("big.bin", 0, 1024)
 
 # Check-then-act semantics you can rely on:
 if not await v.exists("f.txt"):
-    await v.writetext("f.txt", "created once")
+    await v.write_text("f.txt", "created once")
 ```
 
 Inside async code, never call the `SyncVFS` facade — it raises

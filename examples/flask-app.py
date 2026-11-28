@@ -206,12 +206,12 @@ def svc_list(fs: SyncVFS, path: str = "") -> dict[str, Any]:
 
 
 def svc_read(fs: SyncVFS, path: str) -> dict[str, Any]:
-    return {"path": "/" + path, "content": fs.readtext(path),
+    return {"path": "/" + path, "content": fs.read_text(path),
             "size": fs.size(path)}
 
 
 def svc_write(fs: SyncVFS, path: str, content: str) -> dict[str, Any]:
-    fs.writetext(path, content)
+    fs.write_text(path, content)
     return {"path": "/" + path, "written": len(content.encode())}
 
 
@@ -296,9 +296,9 @@ def flask_file(user: str, rel: str) -> Response | tuple[Response, int]:
     fs = sync_vfs()
     try:
         if request.method == "GET":
-            return Response(fs.readtext(rel), mimetype="text/plain")
+            return Response(fs.read_text(rel), mimetype="text/plain")
         if request.method == "PUT":
-            fs.writetext(rel, request.get_data(as_text=True))
+            fs.write_text(rel, request.get_data(as_text=True))
             return jsonify({"written": rel}), 201
         fs.remove(rel)
         return jsonify({"deleted": rel})
@@ -315,7 +315,7 @@ def flask_whoami(user: str) -> Response:
     """Proves the ambient binding works without passing the VFS around."""
     from vfs import sync_vfs as cur
     fs = cur()
-    fs.writetext("last-seen.txt", f"hello {user}\n")
+    fs.write_text("last-seen.txt", f"hello {user}\n")
     return jsonify({"user": user, "files": fs.listdir("")})
 
 

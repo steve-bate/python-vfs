@@ -107,8 +107,8 @@ backend = vfs.FileSystemBackend("/srv/vfs-store")
 user_fs = vfs.user_vfs(backend, "alice")     # rooted at users/alice
 
 async def handler() -> str:
-    await user_fs.writetext("notes.txt", "hello")
-    return await user_fs.readtext("notes.txt")
+    await user_fs.write_text("notes.txt", "hello")
+    return await user_fs.read_text("notes.txt")
 ```
 
 Ambient binding lets middleware root a request without threading the VFS through

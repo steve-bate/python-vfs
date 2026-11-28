@@ -110,7 +110,7 @@ def test_subdir_root_is_relative_to_its_own_root(world: Path) -> None:
     backend = FileSystemBackend(str(world / "users"))
     alice = VFS(backend, "alice")
     sub = run(alice.subdir("."))
-    assert run(sub.readtext("own.txt")) == "alice own"
+    assert run(sub.read_text("own.txt")) == "alice own"
     for bad in ("../bob/bob-secret.txt", "/../bob/bob-secret.txt", "..", "a/../../bob"):
         with pytest.raises(InvalidPath):
             run(sub.read(bad))
@@ -148,7 +148,7 @@ def test_absolute_path_is_rooted_not_system(world: Path) -> None:
     """
     backend = FileSystemBackend(str(world / "users"))
     alice = VFS(backend, "alice")
-    assert run(alice.readtext("/own.txt")) == "alice own"
+    assert run(alice.read_text("/own.txt")) == "alice own"
     with pytest.raises(NotFound):
         run(alice.read("/etc/passwd"))
     with pytest.raises(NotFound):
@@ -170,7 +170,7 @@ def test_hard_link_inside_root_is_just_a_file(world: Path) -> None:
     alice = VFS(FileSystemBackend(str(world / "users")), "alice")
     # alice can read it because it lives in her root — this is a storage-admin
     # concern, not a VFS escape: document rather than pretend to block it.
-    assert run(alice.readtext("hardlink.txt")) == "BOB SECRET"
+    assert run(alice.read_text("hardlink.txt")) == "BOB SECRET"
 
 
 def test_user_vfs_isolates_two_users(world: Path) -> None:
@@ -180,8 +180,8 @@ def test_user_vfs_isolates_two_users(world: Path) -> None:
     b = vfs.user_vfs(backend, "bob")
     run(a.write("f.txt", b"from alice"))
     run(b.write("f.txt", b"from bob"))
-    assert run(a.readtext("f.txt")) == "from alice"
-    assert run(b.readtext("f.txt")) == "from bob"
+    assert run(a.read_text("f.txt")) == "from alice"
+    assert run(b.read_text("f.txt")) == "from bob"
     assert sorted(run(a.listdir(""))) == ["f.txt"]
 
 
@@ -203,7 +203,7 @@ def test_follow_mode_lists_and_reads_in_root_link(world: Path) -> None:
     """An in-root link behaves as its target in follow mode; scope still holds."""
     os.symlink("own.txt", world / "users" / "alice" / "alias.txt")
     alice = VFS(FileSystemBackend(str(world / "users"), symlinks="follow"), "alice")
-    assert run(alice.readtext("alias.txt")) == "alice own"
+    assert run(alice.read_text("alias.txt")) == "alice own"
     assert run(alice.listdir("")) == ["alias.txt", "own.txt"]
 
 
@@ -224,7 +224,7 @@ def test_follow_mode_delete_unlinks_the_link_not_the_target(world: Path) -> None
     alice = VFS(FileSystemBackend(str(world / "users"), symlinks="follow"), "alice")
     run(alice.remove("alias.txt"))
     assert not (world / "users" / "alice" / "alias.txt").is_symlink()
-    assert run(alice.readtext("own.txt")) == "alice own"
+    assert run(alice.read_text("own.txt")) == "alice own"
 
 
 def test_follow_mode_write_clobbers_link_not_target(tmp_path: Path) -> None:
@@ -243,7 +243,7 @@ def test_skip_mode_delete_of_link_leaves_target_untouched(world: Path) -> None:
     """Skip mode never resolves a link for delete either."""
     os.symlink("own.txt", world / "users" / "alice" / "alias.txt")
     alice = VFS(FileSystemBackend(str(world / "users")), "alice")
-    assert run(alice.readtext("own.txt")) == "alice own"
+    assert run(alice.read_text("own.txt")) == "alice own"
     with pytest.raises((NotFound, Unsupported, InvalidPath)):
         run(alice.remove("alias.txt"))
     assert (world / "users" / "alice" / "own.txt").read_text() == "alice own"
@@ -288,4 +288,4 @@ def test_upload_filenames_as_keys_are_validated(world: Path) -> None:
             vfs.user_vfs(backend, bad_id)
     # a legitimate filename is still accepted
     run(alice.write("holiday photo.jpg", b"ok"))
-    assert run(alice.readtext("holiday photo.jpg")) == "ok"
+    assert run(alice.read_text("holiday photo.jpg")) == "ok"

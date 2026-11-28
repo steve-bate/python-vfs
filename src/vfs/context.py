@@ -43,7 +43,7 @@ def current() -> VFS:
 
 
 def open_vfs() -> VFS:
-    """Async callers: `vfs = open_vfs(); await vfs.readtext('a.txt')`."""
+    """Async callers: `vfs = open_vfs(); await vfs.read_text('a.txt')`."""
     return current()
 
 

@@ -106,7 +106,7 @@ def test_delete_readonly_file_refused(store: Path, lvfs: VFS) -> None:
 def test_readonly_file_still_readable(store: Path, lvfs: VFS) -> None:
     run(lvfs.write("f.txt", b"hello"))
     os.chmod(store / "f.txt", 0o444)
-    assert run(lvfs.readtext("f.txt")) == "hello"
+    assert run(lvfs.read_text("f.txt")) == "hello"
 
 
 def test_native_rename_over_readonly_target_refused(store: Path, lvfs: VFS) -> None:

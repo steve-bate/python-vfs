@@ -74,8 +74,8 @@ class SyncVFS:
     def listdir(self, path: str = "") -> list[str]: return self._run(self._async.listdir(path))
     def read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
         return self._run(self._async.read(path, offset, length))
-    def readtext(self, path: str, encoding: str = "utf-8", errors: str = "strict") -> str:
-        return self._run(self._async.readtext(path, encoding, errors))
+    def read_text(self, path: str, encoding: str = "utf-8", errors: str = "strict") -> str:
+        return self._run(self._async.read_text(path, encoding, errors))
     def glob(self, pattern: str) -> list[str]: return self._run(self._async.glob(pattern))
 
     def iterdir(self, path: str = "", *, recursive: bool = False) -> Iterator[str]:
@@ -106,8 +106,8 @@ class SyncVFS:
 
     # ---------- write ----------
     def write(self, path: str, data: bytes) -> None: self._run(self._async.write(path, data))
-    def writetext(self, path: str, text: str, encoding: str = "utf-8") -> None:
-        self._run(self._async.writetext(path, text, encoding))
+    def write_text(self, path: str, text: str, encoding: str = "utf-8") -> None:
+        self._run(self._async.write_text(path, text, encoding))
     def append(self, path: str, data: bytes) -> None: self._run(self._async.append(path, data))
     def touch(self, path: str) -> None: self._run(self._async.touch(path))
     def mkdir(self, path: str, *, parents: bool = False) -> None:

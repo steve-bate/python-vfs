@@ -25,8 +25,8 @@ def test_sync_facade_matches_async_semantics(tmp_path: pathlib.Path) -> None:
     vfs = VFS(FileSystemBackend(str(tmp_path)))
     s = SyncVFS(vfs)
     try:
-        s.writetext("d/f.txt", "hello")
-        assert s.readtext("d/f.txt") == "hello"
+        s.write_text("d/f.txt", "hello")
+        assert s.read_text("d/f.txt") == "hello"
         assert s.listdir("") == ["d"]
         assert s.listdir("d") == ["f.txt"]
         assert s.isdir("d") and s.isfile("d/f.txt")
@@ -36,17 +36,17 @@ def test_sync_facade_matches_async_semantics(tmp_path: pathlib.Path) -> None:
         s.mkdir("new", parents=True)
         assert s.isdir("new")
         with pytest.raises(NotFound):
-            s.readtext("nope.txt")
+            s.read_text("nope.txt")
         with pytest.raises(InvalidPath):
-            s.readtext("../x")
+            s.read_text("../x")
     finally:
         s.close()
 
 
 def test_sync_facade_context_manager(tmp_path: pathlib.Path) -> None:
     with SyncVFS(VFS(FileSystemBackend(str(tmp_path)))) as s:
-        s.writetext("a.txt", "x")
-        assert s.readtext("a.txt") == "x"
+        s.write_text("a.txt", "x")
+        assert s.read_text("a.txt") == "x"
 
 
 def test_sync_file_object(tmp_path: pathlib.Path) -> None:
@@ -85,7 +85,7 @@ def test_sync_facade_ensure_dir(tmp_path: pathlib.Path) -> None:
             assert s.isdir("uploads/photos")
             assert s.listdir("uploads") == ["photos"]
             assert s.usage("") == 0                    # marker-only: no bytes
-            s.writetext("uploads/photos/p.jpg", "x")
+            s.write_text("uploads/photos/p.jpg", "x")
             assert s.listdir("uploads/photos") == ["p.jpg"]
             assert s.usage("") == 1
         finally:
@@ -98,7 +98,7 @@ def test_sync_open_inside_loop_raises() -> None:
     async def inner() -> None:
         s = SyncVFS(vfs)
         with pytest.raises(SyncInEventLoop):
-            s.readtext("x.txt")
+            s.read_text("x.txt")
 
     run(inner())
 
@@ -113,8 +113,8 @@ def test_sync_facade_in_thread_pool() -> None:
     def worker(n: int) -> None:
         try:
             s = SyncVFS(vfs)
-            s.writetext(f"t{n}.txt", f"from {n}")
-            results.append(s.readtext(f"t{n}.txt"))
+            s.write_text(f"t{n}.txt", f"from {n}")
+            results.append(s.read_text(f"t{n}.txt"))
             s.close()
         except BaseException as e:              # noqa: BLE001
             errors.append(e)
@@ -136,7 +136,7 @@ def test_sync_facade_is_concurrency_safe_across_threads(tmp_path: pathlib.Path) 
         vfs = user_vfs(backend, user)
         s = SyncVFS(vfs)
         for i in range(25):
-            s.writetext(f"f{i}.txt", f"{user}-{i}")
+            s.write_text(f"f{i}.txt", f"{user}-{i}")
         assert len(s.listdir("")) == 25
         s.close()
 
@@ -145,8 +145,8 @@ def test_sync_facade_is_concurrency_safe_across_threads(tmp_path: pathlib.Path) 
         t.start()
     for t in ts:
         t.join()
-    assert run(user_vfs(backend, "alice").readtext("f0.txt")) == "alice-0"
-    assert run(user_vfs(backend, "bob").readtext("f0.txt")) == "bob-0"
+    assert run(user_vfs(backend, "alice").read_text("f0.txt")) == "alice-0"
+    assert run(user_vfs(backend, "bob").read_text("f0.txt")) == "bob-0"
 
 
 # ------------------------------------------------------------------- contextvar
@@ -158,9 +158,9 @@ def test_context_binding_isolated_between_async_tasks() -> None:
         try:
             await asyncio.sleep(delay)                  # force interleaving
             vfs = open_vfs()
-            await vfs.writetext("who.txt", user)
+            await vfs.write_text("who.txt", user)
             await asyncio.sleep(delay)
-            return user, await open_vfs().readtext("who.txt")
+            return user, await open_vfs().read_text("who.txt")
         finally:
             unbind(token)
 
@@ -199,7 +199,7 @@ def test_sync_vfs_helper_uses_binding() -> None:
     backend = AsyncMemoryObjectStore()
     token = bind(user_vfs(backend, "alice"))
     try:
-        sync_vfs().writetext("a.txt", "hi")
-        assert sync_vfs().readtext("a.txt") == "hi"
+        sync_vfs().write_text("a.txt", "hi")
+        assert sync_vfs().read_text("a.txt") == "hi"
     finally:
         unbind(token)

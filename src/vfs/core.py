@@ -186,7 +186,7 @@ class VFS:
             length = None          # backend must fetch the whole object anyway
         return await self._backend.read(full, offset, length)
 
-    async def readtext(self, path: str, encoding: str = "utf-8", errors: str = "strict") -> str:
+    async def read_text(self, path: str, encoding: str = "utf-8", errors: str = "strict") -> str:
         return (await self.read(path)).decode(encoding, errors)
 
     def open(self, path: str, mode: str = "r") -> "Stream":
@@ -206,7 +206,7 @@ class VFS:
             raise IsADirectory(path)
         await self._backend.write(self._full(key), bytes(data))
 
-    async def writetext(self, path: str, text: str, encoding: str = "utf-8") -> None:
+    async def write_text(self, path: str, text: str, encoding: str = "utf-8") -> None:
         await self.write(path, text.encode(encoding))
 
     async def append(self, path: str, data: bytes) -> None:
@@ -475,7 +475,7 @@ class Stream:
     async def flush(self) -> None:
         self._need_spool(writing=not self._reading).flush()
 
-    # ---------- text convenience (mirrors readtext/writetext) ----------
+    # ---------- text convenience (mirrors read_text/write_text) ----------
     async def read_text(self, encoding: str = "utf-8",
                         errors: str = "strict") -> str:
         """Whole-file decode: `async with v.open(p, "rb") as f: await f.read_text()`"""
